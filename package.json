@@ -1,7 +1,7 @@
 {
   "name": "ua-invoices",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Windows desktop invoice application (Arabic RTL) â€” Tauri 2 + React + Rust + SQLite",
   "type": "module",
   "scripts": {
