@@ -71,6 +71,7 @@ pub fn run() {
             commands::invoices::get_invoice,
             commands::invoices::create_draft,
             commands::invoices::update_draft,
+            commands::invoices::update_invoice,
             commands::invoices::issue_invoice,
             commands::invoices::preview_invoice,
             commands::invoices::delete_invoice,

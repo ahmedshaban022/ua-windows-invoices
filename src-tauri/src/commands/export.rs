@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::domain::document::InvoiceDocument;
 use crate::domain::error::{AppError, AppResult};
 use crate::export::{self, ImageExportResult, ImageFormat};
-use crate::services::invoicing::Invoice;
+use crate::services::invoicing::{Invoice, InvoiceStatus};
 use crate::state::AppState;
 
 /// The label of the hidden webview that renders the invoice document.
@@ -122,6 +122,10 @@ pub async fn export_invoice_images(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRequest {
+    /// The stored invoice being edited. When it is already issued, the preview
+    /// carries its number and the seller snapshot it was issued with.
+    #[serde(default)]
+    pub invoice_id: Option<i64>,
     pub invoice_number: String,
     pub invoice_date: String,
     pub customer_name: String,
@@ -134,18 +138,29 @@ pub struct PreviewRequest {
     pub lines: Vec<crate::domain::invoice::InvoiceLineInput>,
 }
 
-/// The document a *draft* preview renders (no permanent number yet).
+/// The document the editor previews before anything is saved.
 #[tauri::command]
 pub fn preview_document(app: AppHandle, payload: PreviewRequest) -> AppResult<InvoiceDocument> {
     let state = app.state::<AppState>();
     let currency = state.currency()?;
-    let seller = state.seller_snapshot()?;
+    let issued = match payload.invoice_id {
+        Some(id) => state
+            .with_conn(|conn| crate::services::invoicing::get(conn, id))?
+            .filter(|invoice| invoice.status == InvoiceStatus::Issued),
+        None => None,
+    };
+    let is_draft = issued.is_none();
+    let (invoice_number, seller) = match issued {
+        Some(invoice) => (invoice.display_number, invoice.seller_snapshot),
+        None => (payload.invoice_number, state.seller_snapshot()?),
+    };
     let discount = crate::domain::invoice::Discount::parse(payload.discount.as_ref(), &currency)?;
     let computed = crate::domain::invoice::compute_invoice(&payload.lines, &discount, &currency)?;
     let terms = payload.terms.unwrap_or_default();
     Ok(InvoiceDocument::build_preview(
         crate::domain::document::PreviewInput {
-            invoice_number: &payload.invoice_number,
+            invoice_number: &invoice_number,
+            is_draft,
             invoice_date: &payload.invoice_date,
             customer_name: &payload.customer_name,
             customer_phone: payload.customer_phone.as_deref(),

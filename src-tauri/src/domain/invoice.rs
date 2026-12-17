@@ -76,18 +76,13 @@ impl ComputedInvoice {
 }
 
 /// How the user expressed the discount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiscountKind {
     /// A fixed amount of money.
+    #[default]
     Amount,
     /// A percentage of the subtotal.
     Percent,
-}
-
-impl Default for DiscountKind {
-    fn default() -> Self {
-        DiscountKind::Amount
-    }
 }
 
 impl DiscountKind {
@@ -349,34 +344,19 @@ mod tests {
     #[test]
     fn rejects_blank_name() {
         let egp = Currency::egp();
-        assert!(compute_invoice(
-            &[line("   ", "1", "5")],
-            &Discount::default(),
-            &egp
-        )
-        .is_err());
+        assert!(compute_invoice(&[line("   ", "1", "5")], &Discount::default(), &egp).is_err());
     }
 
     #[test]
     fn rejects_zero_quantity() {
         let egp = Currency::egp();
-        assert!(compute_invoice(
-            &[line("حليب", "0", "5")],
-            &Discount::default(),
-            &egp
-        )
-        .is_err());
+        assert!(compute_invoice(&[line("حليب", "0", "5")], &Discount::default(), &egp).is_err());
     }
 
     #[test]
     fn rejects_negative_price() {
         let egp = Currency::egp();
-        assert!(compute_invoice(
-            &[line("حليب", "1", "-5")],
-            &Discount::default(),
-            &egp
-        )
-        .is_err());
+        assert!(compute_invoice(&[line("حليب", "1", "-5")], &Discount::default(), &egp).is_err());
     }
 
     #[test]
@@ -392,10 +372,9 @@ mod tests {
         .unwrap();
         assert_eq!(discount.value, 25000);
 
-        let result =
-            compute_invoice(&[line("حليب", "2", "25.00")], &discount, &egp).unwrap();
+        let result = compute_invoice(&[line("حليب", "2", "25.00")], &discount, &egp).unwrap();
         assert_eq!(result.subtotal_minor, 5000);
-        assert_eq!(result.discount_minor, 25000.min(5000));
+        assert_eq!(result.discount_minor, 5000);
         assert_eq!(result.total_minor, 0);
         assert_eq!(result.discount_kind, "amount");
     }
@@ -413,8 +392,7 @@ mod tests {
         .unwrap();
         assert_eq!(discount.value, 1000);
 
-        let result =
-            compute_invoice(&[line("حليب", "2", "25.00")], &discount, &egp).unwrap();
+        let result = compute_invoice(&[line("حليب", "2", "25.00")], &discount, &egp).unwrap();
         assert_eq!(result.subtotal_minor, 5000);
         assert_eq!(result.discount_minor, 500);
         assert_eq!(result.total_minor, 4500);
@@ -449,8 +427,7 @@ mod tests {
             &egp,
         )
         .unwrap();
-        let result =
-            compute_invoice(&[line("حليب", "1", "25.00")], &discount, &egp).unwrap();
+        let result = compute_invoice(&[line("حليب", "1", "25.00")], &discount, &egp).unwrap();
         assert_eq!(result.discount_minor, 2500);
         assert_eq!(result.total_minor, 0);
     }
@@ -481,8 +458,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(discount.value, 0);
-        let result =
-            compute_invoice(&[line("حليب", "1", "25.00")], &discount, &egp).unwrap();
+        let result = compute_invoice(&[line("حليب", "1", "25.00")], &discount, &egp).unwrap();
         assert_eq!(result.discount_minor, 0);
         assert_eq!(result.total_minor, 2500);
     }
@@ -504,25 +480,21 @@ mod tests {
     #[test]
     fn rejects_a_malformed_discount() {
         let egp = Currency::egp();
-        assert!(
-            Discount::parse(
-                Some(&DiscountInput {
-                    kind: "amount".into(),
-                    value: "abc".into(),
-                }),
-                &egp,
-            )
-            .is_err()
-        );
-        assert!(
-            Discount::parse(
-                Some(&DiscountInput {
-                    kind: "percent".into(),
-                    value: "-5".into(),
-                }),
-                &egp,
-            )
-            .is_err()
-        );
+        assert!(Discount::parse(
+            Some(&DiscountInput {
+                kind: "amount".into(),
+                value: "abc".into(),
+            }),
+            &egp,
+        )
+        .is_err());
+        assert!(Discount::parse(
+            Some(&DiscountInput {
+                kind: "percent".into(),
+                value: "-5".into(),
+            }),
+            &egp,
+        )
+        .is_err());
     }
 }

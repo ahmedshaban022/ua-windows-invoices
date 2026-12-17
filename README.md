@@ -36,10 +36,10 @@ Full instructions: [`docs/BUILD.md`](docs/BUILD.md).
 
 | Area | Summary |
 | --- | --- |
-| **Invoices** | Draft → issue, permanent non-reusable numbers (`INV-000001`), seller/brand snapshots frozen at issue time, per-line price override, live totals computed in Rust. |
+| **Invoices** | Draft → issue, permanent non-reusable numbers (`INV-000001`), seller/brand snapshots frozen at issue time, per-line price override, live totals computed in Rust. An issued invoice can be corrected in place and keeps its number. |
 | **Catalog** | Instant Arabic search (FTS5 trigram + `LIKE` fallback for short queries), paged list, soft delete. |
 | **Excel** | Two-phase import (dry-run classification → confirmed transactional apply) and export with real numeric price cells. |
-| **History** | Search by customer/date/number, duplicate as a new invoice, trash and restore, permanent purge. |
+| **History** | Search issued invoices and drafts by customer/date/number, edit, duplicate as a new invoice, trash and restore, permanent purge. |
 | **Export** | Real PDF (Chromium), native Windows print dialog, PNG/JPG per A4 page. |
 | **Backup** | SQLite Online Backup API into a zip, validated and integrity-checked before any restore. |
 | **Drafts** | Debounced autosave with recovery after an abrupt termination. |
@@ -92,7 +92,7 @@ npm run test:e2e      # Playwright end-to-end (needs a browser install)
 npm run typecheck     # TypeScript, strict
 ```
 
-Current status: **73 Rust tests**, **6 frontend unit tests**, TypeScript clean.
+Current status: **105 Rust tests**, **6 frontend unit tests**, **28 end-to-end tests**, TypeScript clean.
 
 The acceptance criteria of the PRD and what is *not* verified on a physical
 machine are tracked honestly in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

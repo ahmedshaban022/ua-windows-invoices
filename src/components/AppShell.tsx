@@ -34,7 +34,9 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const title = location.pathname.startsWith("/preview")
     ? "عرض الفاتورة"
-    : (TITLES[location.pathname] ?? "فاتورة");
+    : location.pathname.startsWith("/edit")
+      ? "تعديل الفاتورة"
+      : (TITLES[location.pathname] ?? "فاتورة");
 
   const logo = settings?.logoSvg ?? "";
   const companyName = displayCompanyName(settings);

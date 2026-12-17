@@ -21,6 +21,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0003_invoice_discount.sql",
         include_str!("migrations/0003_invoice_discount.sql"),
     ),
+    (
+        4,
+        "0004_invoice_edited_at.sql",
+        include_str!("migrations/0004_invoice_edited_at.sql"),
+    ),
 ];
 
 /// Apply all pending migrations.
@@ -73,7 +78,7 @@ mod tests {
     fn migrations_apply_to_empty_database() {
         let conn = Connection::open_in_memory().unwrap();
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 4);
 
         // Core tables exist.
         for table in [
@@ -103,7 +108,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         run(&conn).unwrap();
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 4);
     }
 
     #[test]
@@ -160,7 +165,7 @@ mod tests {
         .unwrap();
 
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 4);
 
         // The old invoice keeps its total and gains an empty discount.
         let row: (i64, String, i64, i64) = conn
@@ -175,6 +180,16 @@ mod tests {
         assert_eq!(row.1, "amount");
         assert_eq!(row.2, 0);
         assert_eq!(row.3, 0);
+
+        // It was never edited, so the upgrade must not claim that it was.
+        let edited_at: Option<String> = conn
+            .query_row(
+                "SELECT edited_at FROM invoices WHERE customer_name = 'عميل قديم'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(edited_at.is_none());
     }
 
     #[test]

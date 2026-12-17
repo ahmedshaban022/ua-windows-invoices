@@ -109,6 +109,10 @@ export const createDraft = (input: InvoiceInput) => invoke<Invoice>("create_draf
 export const updateDraft = (id: number, input: InvoiceInput) =>
   invoke<Invoice>("update_draft", { id, input });
 
+/** Correct an issued invoice. Its number and seller snapshot stay. */
+export const updateInvoice = (id: number, input: InvoiceInput) =>
+  invoke<Invoice>("update_invoice", { id, input });
+
 export const issueInvoice = (id: number) => invoke<Invoice>("issue_invoice", { id });
 
 export const previewInvoice = (lines: InvoiceInput["lines"], discount?: DiscountInput | null) =>
@@ -194,6 +198,8 @@ export const invoiceDocument = (invoiceId: number) =>
   invoke<InvoiceDocument>("invoice_document", { invoiceId });
 
 export const previewDocument = (payload: {
+  /** The stored invoice being edited, if any. */
+  invoiceId?: number | null;
   invoiceNumber: string;
   invoiceDate: string;
   customerName: string;

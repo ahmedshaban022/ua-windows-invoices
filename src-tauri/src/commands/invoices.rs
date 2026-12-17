@@ -4,11 +4,12 @@ use tauri::State;
 
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::invoice::{
-    compute_invoice, ComputedInvoice, Discount, DiscountInput, InvoiceLineInput};
+    compute_invoice, ComputedInvoice, Discount, DiscountInput, InvoiceLineInput,
+};
 use crate::services::invoicing::{self, Invoice, InvoiceFilter, InvoiceInput, InvoicePage};
 use crate::state::AppState;
 
-/// Search the issued-invoice history.
+/// Search the invoice history: the issued invoices, or the drafts on request.
 #[tauri::command]
 pub fn list_invoices(
     state: State<'_, AppState>,
@@ -41,6 +42,17 @@ pub fn update_draft(
 ) -> AppResult<Invoice> {
     let currency = state.currency()?;
     state.with_conn(|conn| invoicing::update_draft(conn, id, &input, &currency))
+}
+
+/// Correct an issued invoice in place. Its number and seller snapshot stay.
+#[tauri::command]
+pub fn update_invoice(
+    state: State<'_, AppState>,
+    id: i64,
+    input: InvoiceInput,
+) -> AppResult<Invoice> {
+    let currency = state.currency()?;
+    state.with_conn(|conn| invoicing::update_issued(conn, id, &input, &currency))
 }
 
 /// Issue a draft: allocate the permanent invoice number and freeze the snapshot.

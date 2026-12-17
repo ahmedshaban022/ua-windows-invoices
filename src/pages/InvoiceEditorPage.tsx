@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import { Eye, Plus, Printer, Save, Trash2 } from "lucide-react";
 
 import { InvoicePreview } from "../components/InvoicePreview";
@@ -18,6 +18,7 @@ import type {
   ComputedInvoice,
   DiscountInput,
   DiscountKind,
+  Invoice,
   InvoiceDocument as DocumentModel,
   InvoiceInput,
   InvoiceLineInput,
@@ -34,7 +35,23 @@ interface DraftLine {
   unitPrice: string;
 }
 
-const DRAFT_KEY = "new-invoice";
+/** Everything the user can type in the editor. */
+interface EditorForm {
+  invoiceDate: string;
+  customerName: string;
+  customerPhone: string;
+  notes: string;
+  terms: string[];
+  discountKind: DiscountKind;
+  discountValue: string;
+  lines: DraftLine[];
+}
+
+/** The autosaved working copy, as it is stored for crash recovery. */
+interface WorkingCopy extends Partial<EditorForm> {
+  /** The version of the stored invoice these edits were made on. */
+  invoiceUpdatedAt?: string;
+}
 
 let lineCounter = 0;
 function nextKey() {
@@ -44,6 +61,52 @@ function nextKey() {
 
 function emptyLine(): DraftLine {
   return { key: nextKey(), productId: null, name: "", quantity: "1", unitPrice: "" };
+}
+
+/** The editor fields for a new invoice, or for the stored one being edited. */
+function initialForm(invoice: Invoice | null, exponent: number): EditorForm {
+  if (!invoice) {
+    return {
+      invoiceDate: todayIso(),
+      customerName: "",
+      customerPhone: "",
+      notes: "",
+      terms: [],
+      discountKind: "amount",
+      discountValue: "",
+      lines: [emptyLine()],
+    };
+  }
+  return {
+    invoiceDate: invoice.invoiceDate,
+    customerName: invoice.customerName,
+    customerPhone: invoice.customerPhone ?? "",
+    notes: invoice.notes ?? "",
+    terms: invoice.terms,
+    discountKind: invoice.discountKind,
+    discountValue: discountText(invoice, exponent),
+    lines: invoice.lines.map((line) => ({
+      key: nextKey(),
+      productId: line.productId,
+      name: line.name,
+      quantity: line.quantityDisplay,
+      unitPrice: formatMinor(line.unitPriceMinor, exponent),
+    })),
+  };
+}
+
+/** The stored discount as the user would type it. */
+function discountText(invoice: Invoice, exponent: number): string {
+  if (invoice.discountValue === 0) return "";
+  // A percentage is stored in hundredths, the formatter takes thousandths.
+  return invoice.discountKind === "percent"
+    ? formatThousandths(invoice.discountValue * 10)
+    : formatMinor(invoice.discountValue, exponent);
+}
+
+/** A comparable form of the fields; the line keys are not user data. */
+function fingerprint(form: EditorForm): string {
+  return JSON.stringify({ ...form, lines: form.lines.map((line) => ({ ...line, key: "" })) });
 }
 
 /**
@@ -90,31 +153,114 @@ function discountProblem(
   return null;
 }
 
+/** Compose a new invoice. */
 export function NewInvoicePage() {
+  return <InvoiceEditor invoice={null} />;
+}
+
+/** Edit a stored invoice: a draft, or one that was already issued. */
+export function EditInvoicePage() {
+  const { id } = useParams();
+  const invoiceId = Number(id);
   const navigate = useNavigate();
+  const settings = useSettings((state) => state.settings);
+  const [invoice, setInvoice] = useState<Invoice | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setInvoice(null);
+    setError(null);
+    api
+      .getInvoice(invoiceId)
+      .then((found) => {
+        if (cancelled) return;
+        if (!found) setError("الفاتورة غير موجودة");
+        else if (found.deletedAt) setError("الفاتورة في المحذوفات. استعدها أولًا لتعديلها.");
+        else setInvoice(found);
+      })
+      .catch((caught) => {
+        if (!cancelled) setError(api.errorMessage(caught));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [invoiceId]);
+
+  if (error) {
+    return (
+      <Alert kind="error">
+        <div className="stack" style={{ gap: 8 }}>
+          <div>{error}</div>
+          <Button onClick={() => navigate("/history")}>العودة إلى السجل</Button>
+        </div>
+      </Alert>
+    );
+  }
+  // The stored amounts are turned into text with the currency's precision, so
+  // the editor waits for the settings as well.
+  if (!settings || !invoice) return <Loading label="جارٍ تحميل الفاتورة…" />;
+
+  // Keyed, so nothing typed for one invoice can ever leak into another.
+  return <InvoiceEditor key={invoice.id} invoice={invoice} />;
+}
+
+function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
+  const navigate = useNavigate();
+  const issued = invoice?.status === "issued";
+  const draftKey = invoice ? `edit-invoice-${invoice.id}` : "new-invoice";
   const settings = useSettings((state) => state.settings);
   const exponent = settings?.currencyExponent ?? 2;
   const currencyCode = settings?.currencyCode ?? "EGP";
-  const availableTerms = useMemo(
-    () => (settings?.invoiceTerms ?? []).map((term) => term.trim()).filter(Boolean),
-    [settings],
-  );
 
-  const [invoiceDate, setInvoiceDate] = useState(todayIso());
-  const [customerName, setCustomerName] = useState("");
-  const [customerPhone, setCustomerPhone] = useState("");
-  const [notes, setNotes] = useState("");
-  const [terms, setTerms] = useState<string[]>([]);
-  const [discountKind, setDiscountKind] = useState<DiscountKind>("amount");
-  const [discountValue, setDiscountValue] = useState("");
-  const [lines, setLines] = useState<DraftLine[]>([emptyLine()]);
+  const [initial] = useState(() => initialForm(invoice, exponent));
+  const [invoiceDate, setInvoiceDate] = useState(initial.invoiceDate);
+  const [customerName, setCustomerName] = useState(initial.customerName);
+  const [customerPhone, setCustomerPhone] = useState(initial.customerPhone);
+  const [notes, setNotes] = useState(initial.notes);
+  const [terms, setTerms] = useState<string[]>(initial.terms);
+  const [discountKind, setDiscountKind] = useState<DiscountKind>(initial.discountKind);
+  const [discountValue, setDiscountValue] = useState(initial.discountValue);
+  const [lines, setLines] = useState<DraftLine[]>(initial.lines);
   const [computed, setComputed] = useState<ComputedInvoice | null>(null);
   const [preview, setPreview] = useState<DocumentModel | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [recovered, setRecovered] = useState<unknown>(null);
+  const [recovered, setRecovered] = useState<WorkingCopy | null>(null);
 
-  const hydrated = useRef(false);
+  // What is stored right now: the fields, to tell whether there is anything to
+  // save, and the version, to recognize a working copy that went stale.
+  const [savedFields, setSavedFields] = useState(() => fingerprint(initial));
+  const [savedVersion, setSavedVersion] = useState(invoice?.updatedAt);
+  const hasWorkingCopy = useRef(false);
+
+  const form = useMemo<EditorForm>(
+    () => ({
+      invoiceDate,
+      customerName,
+      customerPhone,
+      notes,
+      terms,
+      discountKind,
+      discountValue,
+      lines,
+    }),
+    [invoiceDate, customerName, customerPhone, notes, terms, discountKind, discountValue, lines],
+  );
+  const dirty = fingerprint(form) !== savedFields;
+
+  // A term that was removed from the settings is still offered on an invoice
+  // that carries it, otherwise it could be neither seen nor taken off.
+  const availableTerms = useMemo(
+    () => [
+      ...new Set(
+        [...(settings?.invoiceTerms ?? []), ...initial.terms]
+          .map((term) => term.trim())
+          .filter(Boolean),
+      ),
+    ],
+    [settings, initial],
+  );
 
   /* ------------------------------------------------- crash recovery (FR-08) */
   useEffect(() => {
@@ -123,8 +269,15 @@ export function NewInvoicePage() {
       try {
         const drafts = await api.listDrafts();
         if (cancelled) return;
-        const match = drafts.find((draft) => draft.key === DRAFT_KEY);
-        if (match && match.data) setRecovered(match.data);
+        const match = drafts.find((draft) => draft.key === draftKey);
+        if (!match?.data) return;
+        const copy = match.data as WorkingCopy;
+        if (copy.invoiceUpdatedAt !== invoice?.updatedAt) {
+          // The invoice was saved after these edits were typed.
+          await api.deleteDraft(draftKey);
+          return;
+        }
+        setRecovered(copy);
       } catch {
         /* A missing draft is not an error. */
       }
@@ -132,40 +285,40 @@ export function NewInvoicePage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [draftKey, invoice]);
 
   const applyRecovered = useCallback(() => {
-    const data = recovered as {
-      invoiceDate?: string;
-      customerName?: string;
-      customerPhone?: string;
-      notes?: string;
-      terms?: string[];
-      discountKind?: DiscountKind;
-      discountValue?: string;
-      lines?: DraftLine[];
-    } | null;
+    const data = recovered;
     if (!data) return;
-    if (data.invoiceDate) setInvoiceDate(data.invoiceDate);
-    if (data.customerName) setCustomerName(data.customerName);
-    if (data.customerPhone) setCustomerPhone(data.customerPhone);
-    if (data.notes) setNotes(data.notes);
-    if (data.terms && data.terms.length > 0) setTerms(data.terms);
-    if (data.discountKind) setDiscountKind(data.discountKind);
-    if (data.discountValue) setDiscountValue(data.discountValue);
-    if (data.lines && data.lines.length > 0) setLines(data.lines);
+    // A field the user emptied is an edit too, so only a missing one is skipped.
+    if (data.invoiceDate !== undefined) setInvoiceDate(data.invoiceDate);
+    if (data.customerName !== undefined) setCustomerName(data.customerName);
+    if (data.customerPhone !== undefined) setCustomerPhone(data.customerPhone);
+    if (data.notes !== undefined) setNotes(data.notes);
+    if (data.terms !== undefined) setTerms(data.terms);
+    if (data.discountKind !== undefined) setDiscountKind(data.discountKind);
+    if (data.discountValue !== undefined) setDiscountValue(data.discountValue);
+    if (data.lines && data.lines.length > 0) {
+      // The stored keys come from an earlier session and may be handed out
+      // again, which would tie two lines together.
+      setLines(data.lines.map((line) => ({ ...line, key: nextKey() })));
+    }
+    hasWorkingCopy.current = true;
     setRecovered(null);
-    toast("تم استعادة المسودة غير المحفوظة", "success");
-  }, [recovered]);
+    toast(
+      invoice ? "تم استعادة التعديلات غير المحفوظة" : "تم استعادة المسودة غير المحفوظة",
+      "success",
+    );
+  }, [recovered, invoice]);
 
   const discardRecovered = useCallback(async () => {
     setRecovered(null);
     try {
-      await api.deleteDraft(DRAFT_KEY);
+      await api.deleteDraft(draftKey);
     } catch {
       /* Ignore: the banner simply disappears. */
     }
-  }, []);
+  }, [draftKey]);
 
   /* ------------------------------------------------------ live Rust totals */
   const lineInputs: InvoiceLineInput[] = useMemo(
@@ -197,10 +350,6 @@ export function NewInvoicePage() {
   );
 
   useEffect(() => {
-    if (!hydrated.current) {
-      hydrated.current = true;
-      return;
-    }
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       const meaningful = lineInputs.filter((line) => line.name.trim().length > 0);
@@ -225,27 +374,25 @@ export function NewInvoicePage() {
   /* ----------------------------------------------- autosave the working copy */
   useEffect(() => {
     const handle = window.setTimeout(() => {
-      const hasContent =
-        customerName.trim().length > 0 ||
-        notes.trim().length > 0 ||
-        discountValue.trim().length > 0 ||
-        lines.some((line) => line.name.trim().length > 0);
-      if (!hasContent) return;
-      api
-        .saveDraft(DRAFT_KEY, {
-          invoiceDate,
-          customerName,
-          customerPhone,
-          notes,
-          terms,
-          discountKind,
-          discountValue,
-          lines,
-        })
-        .catch(() => undefined);
+      const worthKeeping = invoice
+        ? dirty
+        : form.customerName.trim().length > 0 ||
+          form.notes.trim().length > 0 ||
+          form.discountValue.trim().length > 0 ||
+          form.lines.some((line) => line.name.trim().length > 0);
+      if (worthKeeping) {
+        hasWorkingCopy.current = true;
+        api
+          .saveDraft(draftKey, { ...form, invoiceUpdatedAt: savedVersion } satisfies WorkingCopy)
+          .catch(() => undefined);
+      } else if (invoice && hasWorkingCopy.current) {
+        // The user typed the stored values back, so nothing is left to recover.
+        hasWorkingCopy.current = false;
+        api.deleteDraft(draftKey).catch(() => undefined);
+      }
     }, 900);
     return () => window.clearTimeout(handle);
-  }, [invoiceDate, customerName, customerPhone, notes, terms, discountKind, discountValue, lines]);
+  }, [form, dirty, invoice, draftKey, savedVersion]);
 
   /* ------------------------------------------------------- document preview */
   useEffect(() => {
@@ -257,7 +404,8 @@ export function NewInvoicePage() {
     (async () => {
       try {
         const document = await api.previewDocument({
-          invoiceNumber: "مسودة",
+          invoiceId: invoice?.id ?? null,
+          invoiceNumber: invoice?.displayNumber ?? "مسودة",
           invoiceDate,
           customerName: customerName || "العميل",
           customerPhone: customerPhone || null,
@@ -275,6 +423,7 @@ export function NewInvoicePage() {
       cancelled = true;
     };
   }, [
+    invoice,
     computed,
     invoiceDate,
     customerName,
@@ -367,49 +516,88 @@ export function NewInvoicePage() {
       })),
   });
 
-  const saveDraftInvoice = async () => {
+  /** Validate, then run one of the header actions. */
+  const run = async (action: () => Promise<void>) => {
     if (!validate()) return;
     setBusy(true);
     try {
-      const invoice = await api.createDraft(buildInput());
-      await api.deleteDraft(DRAFT_KEY).catch(() => undefined);
+      await action();
+    } catch (error) {
+      toast(api.errorMessage(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const dropWorkingCopy = async () => {
+    hasWorkingCopy.current = false;
+    await api.deleteDraft(draftKey).catch(() => undefined);
+  };
+
+  /** Store the fields as a draft: a new one, or the one being edited. */
+  const storeDraft = async (): Promise<Invoice> => {
+    const input = buildInput();
+    const draft = invoice ? await api.updateDraft(invoice.id, input) : await api.createDraft(input);
+    if (invoice) {
+      setSavedFields(fingerprint(form));
+      setSavedVersion(draft.updatedAt);
+    }
+    await dropWorkingCopy();
+    return draft;
+  };
+
+  /**
+   * Continue on the stored draft once a new invoice has been saved.
+   *
+   * Staying on the "new invoice" screen would make the next click store the
+   * same invoice a second time.
+   */
+  const continueOnDraft = (draft: Invoice) => {
+    if (!invoice) navigate(`/edit/${draft.id}`, { replace: true });
+  };
+
+  const saveDraftInvoice = () =>
+    run(async () => {
+      const draft = await storeDraft();
       toast("تم حفظ المسودة", "success");
-      navigate(`/preview/${invoice.id}`);
-    } catch (error) {
-      toast(api.errorMessage(error), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
+      navigate(`/preview/${draft.id}`);
+    });
 
-  const issueInvoice = async () => {
-    if (!validate()) return;
-    setBusy(true);
-    try {
-      const draft = await api.createDraft(buildInput());
-      const issued = await api.issueInvoice(draft.id);
-      await api.deleteDraft(DRAFT_KEY).catch(() => undefined);
-      toast(`تم إصدار الفاتورة رقم ${issued.displayNumber}`, "success");
-      navigate(`/preview/${issued.id}`);
-    } catch (error) {
-      toast(api.errorMessage(error), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
+  const issueInvoice = () =>
+    run(async () => {
+      const draft = await storeDraft();
+      try {
+        const result = await api.issueInvoice(draft.id);
+        toast(`تم إصدار الفاتورة رقم ${result.displayNumber}`, "success");
+        navigate(`/preview/${result.id}`);
+      } catch (error) {
+        continueOnDraft(draft);
+        throw error;
+      }
+    });
 
-  const printDraft = async () => {
-    if (!validate()) return;
-    setBusy(true);
-    try {
-      const draft = await api.createDraft(buildInput());
+  const printDraft = () =>
+    run(async () => {
+      const draft = await storeDraft();
+      continueOnDraft(draft);
       await api.printInvoice(draft.id);
       toast("تم فتح نافذة الطباعة", "success");
-    } catch (error) {
-      toast(api.errorMessage(error), "error");
-    } finally {
-      setBusy(false);
-    }
+    });
+
+  const saveIssuedInvoice = () =>
+    run(async () => {
+      if (!invoice) return;
+      const result = await api.updateInvoice(invoice.id, buildInput());
+      await dropWorkingCopy();
+      toast(`تم حفظ تعديلات الفاتورة رقم ${result.displayNumber}`, "success");
+      navigate(`/preview/${result.id}`);
+    });
+
+  const cancelEdit = async () => {
+    if (!invoice) return;
+    if (dirty && !window.confirm("هل تريد تجاهل التعديلات التي لم تُحفظ؟")) return;
+    await dropWorkingCopy();
+    navigate(`/preview/${invoice.id}`);
   };
 
   if (!settings) return <Loading label="جارٍ تحميل الإعدادات…" />;
@@ -427,34 +615,67 @@ export function NewInvoicePage() {
     <>
       <div className="page__header">
         <div>
-          <h1 className="page__heading">فاتورة جديدة</h1>
+          <h1 className="page__heading">
+            {invoice ? (
+              <>
+                {issued ? "تعديل الفاتورة" : "تعديل المسودة"}{" "}
+                <span className="ltr">{invoice.displayNumber}</span>
+              </>
+            ) : (
+              "فاتورة جديدة"
+            )}
+          </h1>
           <p className="page__subheading">
-            اكتب بيانات العميل والبنود. الإجمالي يُحسب داخل البرنامج مباشرة.
+            {issued
+              ? "يبقى رقم الفاتورة وبيانات الشركة وقت الإصدار كما هي، وتحل البيانات الجديدة محل القديمة."
+              : "اكتب بيانات العميل والبنود. الإجمالي يُحسب داخل البرنامج مباشرة."}
           </p>
         </div>
         <div className="page__actions">
           <Button onClick={() => setPreviewOpen(true)}>
             <Eye size={16} aria-hidden="true" /> معاينة الفاتورة
           </Button>
-          <Button variant="soft" onClick={printDraft} loading={busy}>
-            <Printer size={16} aria-hidden="true" /> طباعة
-          </Button>
-          <Button onClick={saveDraftInvoice} loading={busy}>
-            <Save size={16} aria-hidden="true" /> حفظ كمسودة
-          </Button>
-          <Button variant="primary" onClick={issueInvoice} loading={busy}>
-            إصدار الفاتورة
-          </Button>
+          {invoice ? (
+            <Button onClick={cancelEdit} disabled={busy}>
+              إلغاء
+            </Button>
+          ) : null}
+          {issued ? (
+            <Button
+              variant="primary"
+              onClick={saveIssuedInvoice}
+              loading={busy}
+              disabled={busy || !dirty}
+            >
+              <Save size={16} aria-hidden="true" /> حفظ التعديلات
+            </Button>
+          ) : (
+            <>
+              <Button variant="soft" onClick={printDraft} loading={busy}>
+                <Printer size={16} aria-hidden="true" /> طباعة
+              </Button>
+              <Button onClick={saveDraftInvoice} loading={busy}>
+                <Save size={16} aria-hidden="true" /> حفظ كمسودة
+              </Button>
+              <Button variant="primary" onClick={issueInvoice} loading={busy}>
+                إصدار الفاتورة
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
       {recovered ? (
         <Alert kind="warning">
           <div className="stack" style={{ gap: 6, flex: 1 }}>
-            <div>يوجد مسودة غير محفوظة من جلسة سابقة. هل تريد استعادتها؟</div>
+            <div>
+              {invoice
+                ? "يوجد تعديلات على هذه الفاتورة لم تُحفظ. هل تريد استعادتها؟"
+                : "يوجد مسودة غير محفوظة من جلسة سابقة. هل تريد استعادتها؟"}
+            </div>
             <div className="btn-row">
               <Button size="sm" variant="primary" onClick={applyRecovered}>
-                استعادة المسودة
+                {invoice ? "استعادة التعديلات" : "استعادة المسودة"}
               </Button>
               <Button size="sm" onClick={discardRecovered}>
                 تجاهل
@@ -568,9 +789,11 @@ export function NewInvoicePage() {
                 </span>
               </div>
             </div>
-            <p className="totals__note">
-              يُحفظ رقم الفاتورة نهائيًا عند الإصدار فقط، ولا يُعاد استخدامه أبدًا.
-            </p>
+            {issued ? null : (
+              <p className="totals__note">
+                يُحفظ رقم الفاتورة نهائيًا عند الإصدار فقط، ولا يُعاد استخدامه أبدًا.
+              </p>
+            )}
           </div>
         }
       >

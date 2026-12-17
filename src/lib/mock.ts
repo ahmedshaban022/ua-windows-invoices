@@ -21,6 +21,7 @@ import type {
   InvoicePage,
   Product,
   ProductPage,
+  SellerSnapshot,
 } from "./types";
 
 interface MockState {
@@ -33,6 +34,7 @@ interface MockState {
 
 /** The payload the frontend sends to preview an unsaved invoice. */
 interface PreviewPayload {
+  invoiceId?: number | null;
   invoiceNumber: string;
   invoiceDate: string;
   customerName: string;
@@ -354,6 +356,7 @@ function buildDocument(
   input: InvoiceInput,
   computed: ComputedInvoice,
   isDraft: boolean,
+  seller: Pick<SellerSnapshot, keyof InvoiceDocument["seller"]> = state.settings,
 ): InvoiceDocument {
   const settings = state.settings;
   const hasDiscount = computed.discountMinor > 0;
@@ -368,12 +371,12 @@ function buildDocument(
     currencyCode: settings.currencyCode,
     currencyNameAr: "جنيه مصري",
     seller: {
-      companyName: settings.companyName,
-      companyPhone: settings.companyPhone,
-      companyAddress: settings.companyAddress,
-      logoSvg: settings.logoSvg,
-      brandColor: settings.brandColor,
-      dateFormat: settings.dateFormat,
+      companyName: seller.companyName,
+      companyPhone: seller.companyPhone,
+      companyAddress: seller.companyAddress,
+      logoSvg: seller.logoSvg,
+      brandColor: seller.brandColor,
+      dateFormat: seller.dateFormat,
     },
     lines: computed.lines.map((line) => ({
       name: line.name,
@@ -439,9 +442,48 @@ function makeInvoice(input: InvoiceInput, status: "draft" | "issued"): Invoice {
     deletedAt: null,
     createdAt: nowIso(),
     updatedAt: nowIso(),
+    editedAt: null,
   };
   state.invoices.push(invoice);
+  persist();
   return invoice;
+}
+
+/** Replace the user-supplied part of an invoice that is in `expected` status. */
+function overwriteInvoice(
+  id: number,
+  input: InvoiceInput,
+  expected: "draft" | "issued",
+): Promise<Invoice> {
+  const invoice = state.invoices.find((item) => item.id === id && !item.deletedAt);
+  if (!invoice) return Promise.reject(new Error("الفاتورة غير موجودة"));
+  if (invoice.status !== expected) {
+    return Promise.reject(
+      new Error(
+        expected === "draft"
+          ? "الفاتورة صادرة بالفعل، افتحها من السجل لتعديلها"
+          : "الفاتورة ما زالت مسودة ولم تصدر بعد",
+      ),
+    );
+  }
+  const computed = computeLines(input.lines, input.discount);
+  const timestamp = nowIso();
+  Object.assign(invoice, {
+    invoiceDate: input.invoiceDate,
+    customerName: input.customerName,
+    customerPhone: input.customerPhone ?? null,
+    notes: input.notes ?? null,
+    terms: (input.terms ?? []).map((term) => term.trim()).filter(Boolean),
+    discountKind: computed.discountKind,
+    discountValue: computed.discountValue,
+    discountMinor: computed.discountMinor,
+    totalMinor: computed.totalMinor,
+    lines: computed.lines.map((line, index) => ({ id: index + 1, ...line })),
+    updatedAt: timestamp,
+    editedAt: expected === "issued" ? timestamp : null,
+  } satisfies Partial<Invoice>);
+  persist();
+  return Promise.resolve(invoice);
 }
 
 /** Dispatch a command to the mock backend. */
@@ -568,32 +610,10 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
     }
     case "create_draft":
       return Promise.resolve(makeInvoice(args.input as InvoiceInput, "draft"));
-    case "update_draft": {
-      const id = Number(args.id);
-      const invoice = state.invoices.find((item) => item.id === id);
-      if (!invoice) return Promise.reject(new Error("الفاتورة غير موجودة"));
-      const input = args.input as InvoiceInput;
-      const computed = computeLines(input.lines, input.discount);
-      invoice.invoiceDate = input.invoiceDate;
-      invoice.customerName = input.customerName;
-      invoice.customerPhone = input.customerPhone ?? null;
-      invoice.notes = input.notes ?? null;
-      invoice.discountKind = computed.discountKind;
-      invoice.discountValue = computed.discountValue;
-      invoice.discountMinor = computed.discountMinor;
-      invoice.totalMinor = computed.totalMinor;
-      invoice.lines = computed.lines.map((line, index) => ({
-        id: index + 1,
-        productId: line.productId,
-        name: line.name,
-        quantityThousandths: line.quantityThousandths,
-        quantityDisplay: line.quantityDisplay,
-        unitPriceMinor: line.unitPriceMinor,
-        lineTotalMinor: line.lineTotalMinor,
-        sortOrder: line.sortOrder,
-      }));
-      return Promise.resolve(invoice);
-    }
+    case "update_draft":
+      return overwriteInvoice(Number(args.id), args.input as InvoiceInput, "draft");
+    case "update_invoice":
+      return overwriteInvoice(Number(args.id), args.input as InvoiceInput, "issued");
     case "issue_invoice": {
       const id = Number(args.id);
       const invoice = state.invoices.find((item) => item.id === id);
@@ -607,10 +627,11 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
     case "list_invoices": {
       const filter = (args.filter ?? {}) as InvoiceFilter;
       const query = normalize(String(filter.query ?? ""));
+      const status = filter.status ?? "issued";
       const filtered = state.invoices.filter(
         (invoice) =>
           !invoice.deletedAt &&
-          invoice.status === "issued" &&
+          invoice.status === status &&
           (query.length === 0 ||
             normalize(invoice.customerName).includes(query) ||
             (invoice.invoiceNumber ?? "").includes(query)),
@@ -699,9 +720,12 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
         (args as unknown as { payload: PreviewPayload }).payload ??
         (args as unknown as PreviewPayload);
       const computed = computeLines(payload.lines ?? [], payload.discount ?? null);
+      const issued = state.invoices.find(
+        (item) => item.id === payload.invoiceId && item.status === "issued",
+      );
       return Promise.resolve(
         buildDocument(
-          payload.invoiceNumber,
+          issued?.displayNumber ?? payload.invoiceNumber,
           {
             invoiceDate: payload.invoiceDate,
             customerName: payload.customerName,
@@ -712,7 +736,8 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
             lines: payload.lines ?? [],
           },
           computed,
-          true,
+          !issued,
+          issued?.sellerSnapshot,
         ),
       );
     }
@@ -748,6 +773,7 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
           },
           computed,
           invoice.status === "draft",
+          invoice.sellerSnapshot,
         ),
       );
     }

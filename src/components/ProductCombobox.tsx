@@ -38,7 +38,9 @@ export function ProductCombobox({
   const [loading, setLoading] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const lastEmitted = useRef<string>("");
+  // Starts from the given value: leaving a line that came pre-filled, without
+  // typing in it, is not an edit and must not detach it from its product.
+  const lastEmitted = useRef<string>(value);
   const listId = useId();
 
   // Debounced search against the catalog.

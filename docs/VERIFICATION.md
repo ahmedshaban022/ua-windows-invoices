@@ -127,6 +127,22 @@ Legend:
 * Verified by `services::invoicing::tests::deleted_numbers_are_not_reused` and
   `duplicate_creates_new_draft_and_keeps_source`.
 
+### Editing a stored invoice (added in 1.2.0) — ✅ / 🟡
+
+* `update_invoice` corrects an issued invoice in one transaction. The number,
+  the seller snapshot, `created_at` and the number sequence stay; `edited_at`
+  is set. `update_draft` still refuses an issued invoice, and neither accepts
+  one that is in the trash.
+* Drafts are listed in the history behind a status filter, so a saved or
+  duplicated draft can be reopened, edited and issued.
+* Verified by the `services::invoicing` tests
+  (`editing_an_issued_invoice_keeps_its_identity`,
+  `a_rejected_edit_leaves_the_invoice_as_it_was` and the ones after them), by
+  `domain::document`'s `previewing_an_edit_matches_the_document_that_is_saved`
+  and by `tests/e2e/edit-invoice.spec.ts`.
+* 🟡 Printing and exporting an invoice after editing it uses the unchanged
+  export path, and was not repeated on a physical machine.
+
 ## 9. PDF / PNG / JPG / print — 🟡
 
 * One canonical React component (`src/components/InvoiceDocument.tsx`) renders
@@ -219,7 +235,8 @@ owner does not assume they are proven:
 
 ### Rust (`cargo test --manifest-path src-tauri/Cargo.toml`)
 
-**74 tests pass** (73 unit + 1 integration).
+**105 tests pass** (104 unit + 1 integration). The breakdown below dates from
+1.0.0; `cargo test` prints the current one.
 
 ```
 domain::arabic        6   normalization of hamza, alef, diacritics, digits
@@ -256,8 +273,9 @@ normalization and FTS query quoting.
 
 ### End-to-end tests (`npm run test:e2e`)
 
-**14 tests pass** — `tests/e2e/app.spec.ts` drives the real UI in a browser
-against the in-memory mock backend:
+**28 tests pass** — they drive the real UI in a browser against the in-memory
+mock backend. `tests/e2e/edit-invoice.spec.ts` (10) covers editing, drafts and
+recovery of unsaved edits. `tests/e2e/app.spec.ts` (18) covers, among others:
 
 1. the interface is Arabic and right-to-left;
 2. the total is computed from the quantity and the unit price;

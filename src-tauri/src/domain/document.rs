@@ -126,8 +126,8 @@ impl InvoiceDocument {
         }
     }
 
-    /// Build the document for a seller snapshot that has no invoice yet
-    /// (used by the live preview of an unsaved invoice).
+    /// Build the document from what is in the editor, before it is saved
+    /// (the live preview of a new invoice or of an edit).
     pub fn build_preview(
         input: PreviewInput<'_>,
         currency: &Currency,
@@ -149,7 +149,7 @@ impl InvoiceDocument {
 
         Self {
             invoice_number: input.invoice_number.to_string(),
-            is_draft: true,
+            is_draft: input.is_draft,
             invoice_date: input.invoice_date.to_string(),
             customer_name: input.customer_name.to_string(),
             customer_phone: input.customer_phone.map(|value| value.to_string()),
@@ -182,6 +182,8 @@ impl InvoiceDocument {
 /// The parts of a document that are known before the invoice is saved.
 pub struct PreviewInput<'a> {
     pub invoice_number: &'a str,
+    /// False while an invoice that was already issued is being edited.
+    pub is_draft: bool,
     pub invoice_date: &'a str,
     pub customer_name: &'a str,
     pub customer_phone: Option<&'a str>,
@@ -230,6 +232,7 @@ mod tests {
         let document = InvoiceDocument::build_preview(
             PreviewInput {
                 invoice_number: "مسودة",
+                is_draft: true,
                 invoice_date: "2026-10-29",
                 customer_name: "عميل",
                 customer_phone: None,
@@ -267,6 +270,7 @@ mod tests {
         let document = InvoiceDocument::build_preview(
             PreviewInput {
                 invoice_number: "مسودة",
+                is_draft: true,
                 invoice_date: "2026-10-29",
                 customer_name: "عميل",
                 customer_phone: None,
@@ -282,5 +286,50 @@ mod tests {
         assert_eq!(document.discount_display.as_deref(), Some("5.00"));
         assert_eq!(document.discount_rate_display.as_deref(), Some("10%"));
         assert_eq!(document.total_display, "45.00");
+    }
+
+    #[test]
+    fn previewing_an_edit_matches_the_document_that_is_saved() {
+        use crate::services::invoicing::{create_draft, issue, update_issued, InvoiceInput};
+
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let mut input = InvoiceInput {
+            invoice_date: "2026-10-29".into(),
+            customer_name: "عميل".into(),
+            customer_phone: None,
+            notes: None,
+            terms: Vec::new(),
+            discount: None,
+            lines: vec![line("حليب", "2", "25.00")],
+        };
+        let draft = create_draft(&conn, &input, &egp, &seller()).unwrap();
+        let issued = issue(&conn, draft.id, &egp, &seller()).unwrap();
+
+        input.lines = vec![line("حليب", "3", "25.00")];
+        let computed = compute_invoice(&input.lines, &Discount::default(), &egp).unwrap();
+        let preview = InvoiceDocument::build_preview(
+            PreviewInput {
+                invoice_number: &issued.display_number,
+                is_draft: false,
+                invoice_date: &input.invoice_date,
+                customer_name: &input.customer_name,
+                customer_phone: None,
+                notes: None,
+                terms: &[],
+                computed: &computed,
+            },
+            &egp,
+            &issued.seller_snapshot,
+        );
+
+        let edited = update_issued(&conn, issued.id, &input, &egp).unwrap();
+        let saved = InvoiceDocument::build(&edited, &egp);
+        assert_eq!(saved.total_display, "75.00");
+        assert!(!saved.is_draft);
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
     }
 }

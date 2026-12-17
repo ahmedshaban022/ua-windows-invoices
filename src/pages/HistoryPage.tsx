@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { Copy, Eye, Printer, Search, Trash2 } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { Copy, Eye, Pencil, Printer, Search, Trash2 } from "lucide-react";
 
-import { Alert, Badge, Card, EmptyState, IconButton, Loading, Pagination } from "../components/ui";
+import {
+  Alert,
+  Badge,
+  Card,
+  EmptyState,
+  IconButton,
+  Loading,
+  Pagination,
+  Select,
+} from "../components/ui";
 import * as api from "../lib/api";
-import { formatDate, formatMinor } from "../lib/format";
-import type { Invoice } from "../lib/types";
+import { formatDate, formatMinor, formatTimestamp } from "../lib/format";
+import type { Invoice, InvoiceStatus } from "../lib/types";
 import { useSettings } from "../state/settings";
 import { toast } from "../state/toast";
 
@@ -16,6 +25,11 @@ export function HistoryPage() {
   const settings = useSettings((state) => state.settings);
   const exponent = settings?.currencyExponent ?? 2;
   const currencyCode = settings?.currencyCode ?? "EGP";
+
+  // The filter lives in the address, so coming back from a draft lands on the
+  // drafts again.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const status: InvoiceStatus = searchParams.get("status") === "draft" ? "draft" : "issued";
 
   const [query, setQuery] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -33,6 +47,7 @@ export function HistoryPage() {
     try {
       const result = await api.listInvoices({
         query,
+        status,
         dateFrom: dateFrom || null,
         dateTo: dateTo || null,
         page,
@@ -45,7 +60,7 @@ export function HistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [query, dateFrom, dateTo, page]);
+  }, [query, status, dateFrom, dateTo, page]);
 
   useEffect(() => {
     const handle = window.setTimeout(() => void load(), 200);
@@ -96,13 +111,32 @@ export function HistoryPage() {
         <div>
           <h1 className="page__heading">سجل الفواتير</h1>
           <p className="page__subheading">
-            الفواتير الصادرة فقط. أرقام الفواتير لا تُعاد حتى بعد الحذف.
+            {status === "draft"
+              ? "المسودات لم تصدر بعد وليس لها رقم نهائي. افتح المسودة لتعديلها أو إصدارها."
+              : "الفواتير الصادرة. أرقام الفواتير لا تُعاد حتى بعد الحذف."}
           </p>
         </div>
       </div>
 
       <Card>
-        <div className="grid grid--3">
+        <div className="grid grid--4">
+          <div className="field">
+            <label className="field__label" htmlFor="history-status">
+              الحالة
+            </label>
+            <Select
+              id="history-status"
+              value={status}
+              onChange={(value) => {
+                setSearchParams(value === "draft" ? { status: "draft" } : {}, { replace: true });
+                setPage(1);
+              }}
+              options={[
+                { value: "issued", label: "الصادرة" },
+                { value: "draft", label: "المسودات" },
+              ]}
+            />
+          </div>
           <div className="field">
             <label className="field__label" htmlFor="history-search">
               بحث
@@ -173,8 +207,12 @@ export function HistoryPage() {
           <Loading />
         ) : items.length === 0 ? (
           <EmptyState
-            title="لا توجد فواتير"
-            description="أصدر أول فاتورة من شاشة «فاتورة جديدة»."
+            title={status === "draft" ? "لا توجد مسودات" : "لا توجد فواتير"}
+            description={
+              status === "draft"
+                ? "تظهر هنا الفواتير المحفوظة كمسودة والمنسوخة."
+                : "أصدر أول فاتورة من شاشة «فاتورة جديدة»."
+            }
           />
         ) : (
           <>
@@ -205,6 +243,12 @@ export function HistoryPage() {
                         <Badge kind={invoice.status === "issued" ? "success" : "warning"}>
                           {invoice.status === "issued" ? "صادرة" : "مسودة"}
                         </Badge>
+                        {invoice.editedAt ? (
+                          <span title={`آخر تعديل: ${formatTimestamp(invoice.editedAt)}`}>
+                            {" "}
+                            <Badge kind="brand">معدّلة</Badge>
+                          </span>
+                        ) : null}
                       </td>
                       <td>
                         <div className="table__actions">
@@ -213,6 +257,13 @@ export function HistoryPage() {
                             onClick={() => navigate(`/preview/${invoice.id}`)}
                           >
                             <Eye size={16} aria-hidden="true" />
+                          </IconButton>
+                          <IconButton
+                            label="تعديل"
+                            onClick={() => navigate(`/edit/${invoice.id}`)}
+                            disabled={busyId === invoice.id}
+                          >
+                            <Pencil size={16} aria-hidden="true" />
                           </IconButton>
                           <IconButton
                             label="طباعة"

@@ -5,7 +5,7 @@ import { AppShell } from "./components/AppShell";
 import { ToastStack } from "./components/ui";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { HistoryPage } from "./pages/HistoryPage";
-import { NewInvoicePage } from "./pages/NewInvoicePage";
+import { EditInvoicePage, NewInvoicePage } from "./pages/InvoiceEditorPage";
 import { PreviewPage } from "./pages/PreviewPage";
 import { ProductsPage } from "./pages/ProductsPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -32,6 +32,7 @@ export function App() {
       <AppShell>
         <Routes>
           <Route path="/" element={<NewInvoicePage />} />
+          <Route path="/edit/:id" element={<EditInvoicePage />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/products" element={<ProductsPage />} />
           <Route path="/trash" element={<TrashPage />} />

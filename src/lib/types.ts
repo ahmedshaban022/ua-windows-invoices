@@ -84,6 +84,8 @@ export interface Invoice {
   deletedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** When the invoice was last corrected after it was issued, if ever. */
+  editedAt: string | null;
 }
 
 export interface InvoicePage {
@@ -124,6 +126,8 @@ export interface InvoiceInput {
 
 export interface InvoiceFilter {
   query?: string;
+  /** Which invoices to list; the issued ones by default. */
+  status?: InvoiceStatus | null;
   dateFrom?: string | null;
   dateTo?: string | null;
   page?: number | null;

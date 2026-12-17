@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::now;
 use crate::domain::error::{AppError, AppResult};
-use crate::domain::invoice::{
-    compute_invoice, DiscountInput, InvoiceLineInput, SellerSnapshot,
-};
+use crate::domain::invoice::{compute_invoice, DiscountInput, InvoiceLineInput, SellerSnapshot};
 use crate::domain::money::Currency;
 use crate::domain::numbering::{draft_identifier, format_invoice_number};
 
@@ -83,6 +81,8 @@ pub struct Invoice {
     pub deleted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// When the invoice was last corrected after it was issued, if ever.
+    pub edited_at: Option<String>,
 }
 
 /// Fields the user supplies when creating or issuing an invoice.
@@ -157,6 +157,9 @@ pub struct InvoicePage {
 pub struct InvoiceFilter {
     #[serde(default)]
     pub query: String,
+    /// Which invoices to list. The history shows the issued ones by default.
+    #[serde(default)]
+    pub status: Option<InvoiceStatus>,
     #[serde(default)]
     pub date_from: Option<String>,
     #[serde(default)]
@@ -270,9 +273,36 @@ pub fn update_draft(
     input: &InvoiceInput,
     currency: &Currency,
 ) -> AppResult<Invoice> {
+    overwrite(conn, invoice_id, input, currency, InvoiceStatus::Draft)
+}
+
+/// Correct an issued invoice in place.
+///
+/// The invoice keeps its number, its issue-time seller snapshot and its
+/// creation time; only what the user typed is replaced. `edited_at` records
+/// that the invoice no longer reads as it was issued.
+pub fn update_issued(
+    conn: &Connection,
+    invoice_id: i64,
+    input: &InvoiceInput,
+    currency: &Currency,
+) -> AppResult<Invoice> {
+    overwrite(conn, invoice_id, input, currency, InvoiceStatus::Issued)
+}
+
+/// Replace the user-supplied part of an invoice that is in the `expected`
+/// status, lines included, in one transaction.
+fn overwrite(
+    conn: &Connection,
+    invoice_id: i64,
+    input: &InvoiceInput,
+    currency: &Currency,
+    expected: InvoiceStatus,
+) -> AppResult<Invoice> {
     input.validate()?;
     let discount = crate::domain::invoice::Discount::parse(input.discount.as_ref(), currency)?;
     let computed = compute_invoice(&input.lines, &discount, currency)?;
+    let timestamp = now();
 
     let tx = conn.unchecked_transaction()?;
     let status: Option<String> = tx
@@ -282,16 +312,21 @@ pub fn update_draft(
             |row| row.get(0),
         )
         .optional()?;
-    match status {
-        None => return Err(AppError::not_found("الفاتورة غير موجودة")),
-        Some(s) if s == "issued" => return Err(AppError::conflict("لا يمكن تعديل فاتورة صادرة")),
-        _ => {}
+    let status = status
+        .map(|text| InvoiceStatus::parse(&text))
+        .ok_or_else(|| AppError::not_found("الفاتورة غير موجودة"))?;
+    if status != expected {
+        return Err(AppError::conflict(match status {
+            InvoiceStatus::Issued => "الفاتورة صادرة بالفعل، افتحها من السجل لتعديلها",
+            InvoiceStatus::Draft => "الفاتورة ما زالت مسودة ولم تصدر بعد",
+        }));
     }
+    let edited_at = (expected == InvoiceStatus::Issued).then(|| timestamp.clone());
 
     tx.execute(
         "UPDATE invoices SET invoice_date = ?2, customer_name = ?3, customer_phone = ?4,
              notes = ?5, terms_json = ?6, total_minor = ?7, updated_at = ?8,
-             discount_kind = ?9, discount_value = ?10, discount_minor = ?11
+             discount_kind = ?9, discount_value = ?10, discount_minor = ?11, edited_at = ?12
          WHERE id = ?1",
         params![
             invoice_id,
@@ -309,10 +344,11 @@ pub fn update_draft(
                 .filter(|n| !n.is_empty()),
             serde_json::to_string(&clean_terms(&input.terms))?,
             computed.total_minor,
-            now(),
+            timestamp,
             computed.discount_kind,
             computed.discount_value,
             computed.discount_minor,
+            edited_at,
         ],
     )?;
     tx.execute(
@@ -355,7 +391,7 @@ pub fn get(conn: &Connection, id: i64) -> AppResult<Option<Invoice>> {
         .query_row(
             "SELECT id, invoice_number, invoice_date, customer_name, customer_phone, notes,
                     terms_json, status, seller_snapshot_json, total_minor, deleted_at, created_at, updated_at,
-                    discount_kind, discount_value, discount_minor
+                    discount_kind, discount_value, discount_minor, edited_at
              FROM invoices WHERE id = ?1",
             [id],
             map_invoice,
@@ -439,6 +475,7 @@ fn map_invoice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Invoice> {
         deleted_at: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        edited_at: row.get(16)?,
     })
 }
 
@@ -449,19 +486,15 @@ pub fn list(conn: &Connection, filter: &InvoiceFilter) -> AppResult<InvoicePage>
     let query = filter.query.trim().to_string();
     let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
 
-    let (where_sql, mut params): (String, Vec<rusqlite::types::Value>) = if query.is_empty() {
-        (
-            "WHERE deleted_at IS NULL AND status = 'issued'".to_string(),
-            vec![],
-        )
-    } else {
-        (
-            "WHERE deleted_at IS NULL AND status = 'issued'
-                   AND (customer_name LIKE ?1 ESCAPE '\\' OR invoice_number LIKE ?1 ESCAPE '\\')"
-                .to_string(),
-            vec![rusqlite::types::Value::Text(like)],
-        )
-    };
+    let status = filter.status.unwrap_or(InvoiceStatus::Issued);
+    let mut where_sql = "WHERE deleted_at IS NULL AND status = ?1".to_string();
+    let mut params = vec![rusqlite::types::Value::Text(status.as_str().to_string())];
+    if !query.is_empty() {
+        params.push(rusqlite::types::Value::Text(like));
+        where_sql.push_str(
+            " AND (customer_name LIKE ?2 ESCAPE '\\' OR invoice_number LIKE ?2 ESCAPE '\\')",
+        );
+    }
 
     let date_clause = build_date_clause(filter, &mut params);
 
@@ -473,7 +506,7 @@ pub fn list(conn: &Connection, filter: &InvoiceFilter) -> AppResult<InvoicePage>
     let list_sql = format!(
         "SELECT id, invoice_number, invoice_date, customer_name, customer_phone, notes,
                 terms_json, status, seller_snapshot_json, total_minor, deleted_at, created_at, updated_at,
-                discount_kind, discount_value, discount_minor
+                discount_kind, discount_value, discount_minor, edited_at
          FROM invoices {where_sql}{date_clause}
          ORDER BY invoice_date DESC, id DESC LIMIT ? OFFSET ?"
     );
@@ -552,7 +585,7 @@ pub fn list_trashed(conn: &Connection) -> AppResult<Vec<Invoice>> {
     let mut stmt = conn.prepare(
         "SELECT id, invoice_number, invoice_date, customer_name, customer_phone, notes,
                 terms_json, status, seller_snapshot_json, total_minor, deleted_at, created_at, updated_at,
-                discount_kind, discount_value, discount_minor
+                discount_kind, discount_value, discount_minor, edited_at
          FROM invoices WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
     )?;
     let mut items = stmt
@@ -866,6 +899,169 @@ mod tests {
 
         let page = list(&conn, &InvoiceFilter::default()).unwrap();
         assert_eq!(page.total, 1);
+    }
+
+    /// What the user sends back after changing nearly everything.
+    fn correction() -> InvoiceInput {
+        InvoiceInput {
+            invoice_date: "2026-11-01".into(),
+            customer_name: "عميل معدّل".into(),
+            customer_phone: None,
+            notes: Some("بعد التصحيح".into()),
+            terms: vec!["حقوق النشر محفوظة".into()],
+            discount: Some(DiscountInput {
+                kind: "percent".into(),
+                value: "10".into(),
+            }),
+            lines: vec![line("خبز", "3", "10.00"), line("أرز", "1", "70.00")],
+        }
+    }
+
+    fn issued_invoice(conn: &Connection) -> Invoice {
+        let egp = Currency::egp();
+        let draft = create_draft(conn, &input(), &egp, &seller()).unwrap();
+        issue(conn, draft.id, &egp, &seller()).unwrap()
+    }
+
+    #[test]
+    fn editing_an_issued_invoice_keeps_its_identity() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let draft = create_draft(&conn, &input(), &egp, &seller()).unwrap();
+        let mut original_seller = seller();
+        original_seller.company_name = "شركة وقت الإصدار".into();
+        let issued = issue(&conn, draft.id, &egp, &original_seller).unwrap();
+        assert!(issued.edited_at.is_none());
+
+        let edited = update_issued(&conn, issued.id, &correction(), &egp).unwrap();
+
+        // The identity of the document does not move.
+        assert_eq!(edited.id, issued.id);
+        assert_eq!(edited.invoice_number, issued.invoice_number);
+        assert_eq!(edited.status, InvoiceStatus::Issued);
+        assert_eq!(edited.created_at, issued.created_at);
+        assert_eq!(edited.seller_snapshot, original_seller);
+        assert!(edited.edited_at.is_some());
+
+        // Everything the user typed is replaced: 30.00 + 70.00, minus 10%.
+        assert_eq!(edited.invoice_date, "2026-11-01");
+        assert_eq!(edited.customer_name, "عميل معدّل");
+        assert!(edited.customer_phone.is_none());
+        assert_eq!(edited.notes.as_deref(), Some("بعد التصحيح"));
+        assert_eq!(edited.terms, vec!["حقوق النشر محفوظة".to_string()]);
+        assert_eq!(edited.discount_minor, 1000);
+        assert_eq!(edited.total_minor, 9000);
+        let names: Vec<&str> = edited.lines.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["خبز", "أرز"]);
+
+        // It is still one invoice, and the next one takes the next number.
+        assert_eq!(list(&conn, &InvoiceFilter::default()).unwrap().total, 1);
+        assert_eq!(
+            issued_invoice(&conn).invoice_number.as_deref(),
+            Some("INV-000002")
+        );
+    }
+
+    #[test]
+    fn a_rejected_edit_leaves_the_invoice_as_it_was() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let issued = issued_invoice(&conn);
+
+        let mut no_lines = correction();
+        no_lines.lines.clear();
+        let mut bad_price = correction();
+        bad_price.lines[1].unit_price = "abc".into();
+        let mut no_customer = correction();
+        no_customer.customer_name = " ".into();
+        for bad in [no_lines, bad_price, no_customer] {
+            assert!(update_issued(&conn, issued.id, &bad, &egp).is_err());
+        }
+
+        let stored = get(&conn, issued.id).unwrap().unwrap();
+        assert_eq!(stored.customer_name, issued.customer_name);
+        assert_eq!(stored.total_minor, issued.total_minor);
+        assert_eq!(stored.lines.len(), 1);
+        assert!(stored.edited_at.is_none());
+    }
+
+    #[test]
+    fn each_update_only_accepts_its_own_status() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let draft = create_draft(&conn, &input(), &egp, &seller()).unwrap();
+        assert!(update_issued(&conn, draft.id, &correction(), &egp).is_err());
+
+        let updated = update_draft(&conn, draft.id, &correction(), &egp).unwrap();
+        assert_eq!(updated.total_minor, 9000);
+        assert!(updated.invoice_number.is_none());
+        assert!(updated.edited_at.is_none());
+
+        issue(&conn, draft.id, &egp, &seller()).unwrap();
+        assert!(update_draft(&conn, draft.id, &input(), &egp).is_err());
+    }
+
+    #[test]
+    fn missing_and_trashed_invoices_cannot_be_edited() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        assert!(update_issued(&conn, 404, &correction(), &egp).is_err());
+
+        let issued = issued_invoice(&conn);
+        soft_delete(&conn, issued.id).unwrap();
+        assert!(update_issued(&conn, issued.id, &correction(), &egp).is_err());
+
+        restore(&conn, issued.id).unwrap();
+        assert!(update_issued(&conn, issued.id, &correction(), &egp).is_ok());
+    }
+
+    #[test]
+    fn an_edited_invoice_survives_the_trash_and_duplicates_as_edited() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let issued = issued_invoice(&conn);
+        let edited = update_issued(&conn, issued.id, &correction(), &egp).unwrap();
+
+        soft_delete(&conn, issued.id).unwrap();
+        restore(&conn, issued.id).unwrap();
+        let restored = get(&conn, issued.id).unwrap().unwrap();
+        assert_eq!(restored.edited_at, edited.edited_at);
+        assert_eq!(restored.total_minor, 9000);
+
+        let copy = duplicate_as_new(&conn, issued.id, &egp, &seller()).unwrap();
+        assert_eq!(copy.total_minor, 9000);
+        assert_eq!(copy.lines.len(), 2);
+        assert!(copy.edited_at.is_none());
+    }
+
+    #[test]
+    fn drafts_are_listed_only_when_asked_for() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        issued_invoice(&conn);
+        let mut other = input();
+        other.customer_name = "صاحب المسودة".into();
+        let draft = create_draft(&conn, &other, &egp, &seller()).unwrap();
+
+        let issued_only = list(&conn, &InvoiceFilter::default()).unwrap();
+        assert_eq!(issued_only.total, 1);
+        assert_eq!(issued_only.items[0].status, InvoiceStatus::Issued);
+
+        // The status, the search and the dates are numbered parameters of one
+        // statement, so they are exercised together.
+        let drafts = list(
+            &conn,
+            &InvoiceFilter {
+                status: Some(InvoiceStatus::Draft),
+                query: "المسودة".into(),
+                date_from: Some("2026-10-01".into()),
+                date_to: Some("2026-10-31".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(drafts.total, 1);
+        assert_eq!(drafts.items[0].id, draft.id);
     }
 
     #[test]
