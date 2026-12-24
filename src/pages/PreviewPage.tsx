@@ -7,6 +7,7 @@ import { InvoicePreview } from "../components/InvoicePreview";
 import { Alert, Badge, Button, Card, Loading } from "../components/ui";
 import * as api from "../lib/api";
 import { formatDate, formatMinor, formatTimestamp } from "../lib/format";
+import { useShortcuts } from "../lib/shortcuts";
 import type { Invoice, InvoiceDocument as DocumentModel } from "../lib/types";
 import { useSettings } from "../state/settings";
 import { toast } from "../state/toast";
@@ -92,6 +93,12 @@ export function PreviewPage() {
     }
   };
 
+  useShortcuts({
+    print: () => {
+      if (!busy) void print();
+    },
+  });
+
   const issue = async () => {
     if (!invoice) return;
     setBusy(true);
@@ -156,7 +163,7 @@ export function PreviewPage() {
               <Pencil size={16} aria-hidden="true" /> تعديل
             </Button>
           )}
-          <Button variant="soft" onClick={print} loading={busy}>
+          <Button variant="soft" onClick={print} loading={busy} title="Ctrl+P">
             <Printer size={16} aria-hidden="true" /> طباعة
           </Button>
           <Button variant="soft" onClick={exportImages} loading={busy}>

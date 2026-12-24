@@ -19,6 +19,7 @@ use crate::domain::error::{AppError, AppResult};
 use crate::domain::money::parse_price;
 use crate::domain::money::Currency;
 use crate::services::catalog::ProductInput;
+use crate::services::invoicing::{self, InvoiceFilter, InvoiceStatus};
 
 /// Which column holds which field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,8 +531,7 @@ pub fn export(
     query: &str,
     currency: &Currency,
 ) -> AppResult<usize> {
-    let page = crate::services::catalog::search(conn, query, 1, 100_000, false)?;
-    let products = page.items;
+    let products = crate::services::catalog::search_all(conn, query)?;
 
     let mut workbook = rust_xlsxwriter::Workbook::new();
     {
@@ -570,6 +570,89 @@ pub fn export(
         .map_err(|e| AppError::io(format!("تعذّر حفظ ملف Excel: {e}")))?;
 
     Ok(products.len())
+}
+
+/// The width of each column of the invoice export, in the order they are written.
+const INVOICE_COLUMN_WIDTHS: [f64; 7] = [16.0, 13.0, 32.0, 18.0, 15.0, 15.0, 15.0];
+
+/// Export the invoices the history filter matches, with a row of totals.
+///
+/// Every matching invoice is written, not just the page on screen. Dates and
+/// amounts are real date and number cells, so a spreadsheet can compute with
+/// them. The totals are summed here, on the stored integer amounts.
+pub fn export_invoices(
+    conn: &Connection,
+    path: &std::path::Path,
+    filter: &InvoiceFilter,
+    currency: &Currency,
+) -> AppResult<usize> {
+    let invoices = invoicing::find_all(conn, filter)?;
+    if invoices.is_empty() {
+        return Err(AppError::validation("لا توجد فواتير لتصديرها"));
+    }
+
+    let bold = rust_xlsxwriter::Format::new().set_bold();
+    let money = rust_xlsxwriter::Format::new().set_num_format("#,##0.00");
+    let bold_money = money.clone().set_bold();
+    let date_format = rust_xlsxwriter::Format::new().set_num_format("dd/mm/yyyy");
+    let major = |minor: i64| minor as f64 / 10f64.powi(currency.exponent as i32);
+
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.set_name(match filter.status {
+        Some(InvoiceStatus::Draft) => "المسودات",
+        _ => "الفواتير",
+    })?;
+    sheet.set_right_to_left(true);
+    sheet.set_freeze_panes(1, 0)?;
+    for (column, width) in INVOICE_COLUMN_WIDTHS.into_iter().enumerate() {
+        sheet.set_column_width(column as u16, width)?;
+    }
+
+    let code = &currency.code;
+    let headers = [
+        "رقم الفاتورة".to_string(),
+        "التاريخ".to_string(),
+        "العميل".to_string(),
+        "الهاتف".to_string(),
+        format!("المجموع ({code})"),
+        format!("الخصم ({code})"),
+        format!("الإجمالي ({code})"),
+    ];
+    sheet.write_row_with_format(0, 0, headers, &bold)?;
+
+    let (mut subtotals, mut discounts, mut totals) = (0i64, 0i64, 0i64);
+    for (index, invoice) in invoices.iter().enumerate() {
+        let row = index as u32 + 1;
+        let subtotal = invoice.total_minor + invoice.discount_minor;
+        sheet.write_string(row, 0, &invoice.display_number)?;
+        match rust_xlsxwriter::ExcelDateTime::parse_from_str(&invoice.invoice_date) {
+            Ok(date) => sheet.write_datetime_with_format(row, 1, date, &date_format)?,
+            Err(_) => sheet.write_string(row, 1, &invoice.invoice_date)?,
+        };
+        sheet.write_string(row, 2, &invoice.customer_name)?;
+        if let Some(phone) = &invoice.customer_phone {
+            // Text, so the leading zero stays.
+            sheet.write_string(row, 3, phone)?;
+        }
+        sheet.write_number_with_format(row, 4, major(subtotal), &money)?;
+        sheet.write_number_with_format(row, 5, major(invoice.discount_minor), &money)?;
+        sheet.write_number_with_format(row, 6, major(invoice.total_minor), &money)?;
+        subtotals += subtotal;
+        discounts += invoice.discount_minor;
+        totals += invoice.total_minor;
+    }
+
+    let last = invoices.len() as u32 + 1;
+    sheet.write_string_with_format(last, 0, "الإجمالي", &bold)?;
+    sheet.write_number_with_format(last, 4, major(subtotals), &bold_money)?;
+    sheet.write_number_with_format(last, 5, major(discounts), &bold_money)?;
+    sheet.write_number_with_format(last, 6, major(totals), &bold_money)?;
+
+    workbook
+        .save(path)
+        .map_err(|e| AppError::io(format!("تعذّر حفظ ملف Excel: {e}")))?;
+    Ok(invoices.len())
 }
 
 /// Write the import template file (Name / Price / SKU headers plus an example row).
@@ -766,6 +849,96 @@ mod tests {
         let rows: Vec<_> = range.rows().collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1][0].to_string(), "حليب");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Issue an invoice of one line, 1 × `price`, with a 5.00 discount.
+    fn issue_invoice(conn: &Connection, customer: &str, date: &str, price: &str) {
+        let egp = Currency::egp();
+        let seller = crate::domain::invoice::SellerSnapshot::default();
+        let input: invoicing::InvoiceInput = serde_json::from_value(serde_json::json!({
+            "invoiceDate": date,
+            "customerName": customer,
+            "customerPhone": "01001234567",
+            "discount": { "kind": "amount", "value": "5" },
+            "lines": [{ "name": "بند", "quantity": "1", "unitPrice": price }],
+        }))
+        .unwrap();
+        let draft = invoicing::create_draft(conn, &input, &egp, &seller).unwrap();
+        invoicing::issue(conn, draft.id, &egp, &seller).unwrap();
+    }
+
+    #[test]
+    fn exports_every_matching_invoice_with_totals() {
+        let path = temp_path("invoices.xlsx");
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        issue_invoice(&conn, "خارج الفترة", "2026-09-30", "999");
+        // More than the 200 rows a page of the history may hold.
+        for _ in 0..205 {
+            issue_invoice(&conn, "أحمد", "2026-10-05", "10.10");
+        }
+
+        let filter = InvoiceFilter {
+            query: "احمد".into(),
+            date_from: Some("2026-10-01".into()),
+            date_to: Some("2026-10-31".into()),
+            page_size: Some(25),
+            ..Default::default()
+        };
+        assert_eq!(export_invoices(&conn, &path, &filter, &egp).unwrap(), 205);
+
+        let mut workbook: Xlsx<_> = calamine::open_workbook(&path).unwrap();
+        let range = workbook.worksheet_range("الفواتير").unwrap();
+        let rows: Vec<_> = range.rows().collect();
+        assert_eq!(rows.len(), 207);
+        assert_eq!(rows[1][0].to_string(), "INV-000206");
+        assert!(matches!(rows[1][1], Data::DateTime(_)), "{:?}", rows[1][1]);
+        assert_eq!(rows[1][3], Data::String("01001234567".into()));
+        assert_eq!(rows[1][4], Data::Float(10.1));
+        assert_eq!(rows[1][5], Data::Float(5.0));
+        assert_eq!(rows[1][6], Data::Float(5.1));
+        // 205 × 5.10, exact because it was summed in minor units.
+        assert_eq!(rows[206][0].to_string(), "الإجمالي");
+        assert_eq!(rows[206][4], Data::Float(2070.5));
+        assert_eq!(rows[206][5], Data::Float(1025.0));
+        assert_eq!(rows[206][6], Data::Float(1045.5));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_export_without_invoices_writes_no_file() {
+        let path = temp_path("no-invoices.xlsx");
+        let conn = open_in_memory().unwrap();
+        let filter = InvoiceFilter::default();
+        assert!(export_invoices(&conn, &path, &filter, &Currency::egp()).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn exports_the_whole_catalog_not_just_a_page() {
+        let path = temp_path("export-all.xlsx");
+        let conn = open_in_memory().unwrap();
+        for index in 0..250 {
+            crate::services::catalog::create(
+                &conn,
+                &ProductInput {
+                    name: format!("صنف {index}"),
+                    base_price_minor: 100,
+                    sku: None,
+                },
+            )
+            .unwrap();
+        }
+
+        // Everything, a short query (LIKE) and a longer one (full-text index).
+        for query in ["", "صن", "صنف"] {
+            let count = export(&conn, &path, query, &Currency::egp()).unwrap();
+            assert_eq!(count, 250, "query {query:?}");
+            let mut workbook: Xlsx<_> = calamine::open_workbook(&path).unwrap();
+            let range = workbook.worksheet_range("Sheet1").unwrap();
+            assert_eq!(range.rows().count(), 251);
+        }
         let _ = std::fs::remove_file(path);
     }
 

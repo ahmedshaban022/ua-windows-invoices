@@ -104,7 +104,7 @@ test.describe("برنامج الفواتير", () => {
 
     await page.getByRole("button", { name: "رجوع" }).click();
     await page.getByRole("link", { name: "سجل الفواتير" }).click();
-    await expect(page.getByRole("cell", { name: "INV-000001" })).toBeVisible();
+    await expect(page.getByRole("cell", { name: "INV-000001", exact: true })).toBeVisible();
   });
 
   test("يحفظ مسودة غير محفوظة ويستعيدها", async ({ page }) => {

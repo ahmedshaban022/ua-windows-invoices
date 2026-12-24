@@ -202,6 +202,31 @@ mod tests {
         assert_eq!(egp.parse_major_to_minor("  7.25 "), Some(725));
     }
 
+    /// The same table is in `src/test/format.test.ts`: the editor shows what
+    /// the frontend parses, and what is stored is parsed here.
+    #[test]
+    fn typed_amounts_match_the_frontend() {
+        let egp = Currency::egp();
+        for (text, minor) in [
+            ("12٫50", Some(1250)),
+            ("١٢٫٥", Some(1250)),
+            ("12,50", Some(1250)),
+            ("1,234.50", Some(123_450)),
+            ("1,234,567", Some(123_456_700)),
+            (" 1 234.5 ", Some(123_450)),
+            ("12.991", Some(1299)),
+            ("12.995", Some(1300)),
+            (".5", Some(50)),
+            ("", None),
+            (".", None),
+            ("1.2.3", None),
+            ("-5", None),
+            ("abc", None),
+        ] {
+            assert_eq!(parse_price(text, &egp), minor, "{text:?}");
+        }
+    }
+
     #[test]
     fn rejects_malformed_prices() {
         let egp = Currency::egp();

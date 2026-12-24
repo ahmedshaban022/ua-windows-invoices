@@ -66,14 +66,16 @@ export function formatMinor(minor: number, exponent = 2): string {
 /**
  * Parse a user-typed amount into integer minor units.
  *
- * Accepts Arabic-Indic digits, `.` and `٫` as the decimal separator and
- * thousands separators. Returns `null` when the text is not a valid amount.
+ * Mirrors `parse_major_to_minor` in Rust, so the screen never shows another
+ * amount than the one that is stored: Arabic-Indic digits are accepted, `.` and
+ * `٫` are the decimal mark, and so is a single comma when there is no other
+ * mark ("12,50"). Any other comma separates thousands ("1,234.50"). Returns
+ * `null` when the text is not a valid amount.
  */
 export function parseAmount(text: string, exponent = 2): number | null {
-  const cleaned = normalizeDigits(text)
-    .trim()
-    .replace(/[,\s٫,]/g, "")
-    .replace(/٫/g, ".");
+  const marked = normalizeDigits(text).replace(/٫/g, ".");
+  const decimalComma = !marked.includes(".") && marked.split(",").length === 2;
+  const cleaned = marked.replace(/,/g, decimalComma ? "." : "").replace(/\s/g, "");
   if (cleaned.length === 0) return null;
   if (!/^\d*\.?\d*$/.test(cleaned)) return null;
 
@@ -83,16 +85,11 @@ export function parseAmount(text: string, exponent = 2): number | null {
   const intValue = Number(intPart || "0");
   if (!Number.isFinite(intValue)) return null;
 
-  let frac = fracPart.slice(0, exponent).padEnd(exponent, "0");
-  let minor = intValue * 10 ** exponent + Number(frac || "0");
+  const frac = fracPart.slice(0, exponent).padEnd(exponent, "0");
+  const minor = intValue * 10 ** exponent + Number(frac || "0");
 
   // Round half-up on the first dropped digit.
-  if (fracPart.length > exponent) {
-    const next = Number(fracPart[exponent]);
-    const half = 5 * 10 ** Math.max(0, fracPart.length - exponent - 1);
-    if (next * half >= 10 ** Math.max(0, fracPart.length - exponent - 1)) minor += 1;
-  }
-  return minor;
+  return Number(fracPart[exponent] ?? "0") >= 5 ? minor + 1 : minor;
 }
 
 /** Format integer thousandths as a decimal string. */

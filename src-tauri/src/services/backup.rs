@@ -11,7 +11,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -316,7 +317,131 @@ pub fn hash_file(path: &Path) -> AppResult<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
+/// How long the data may go without a backup before the user is told.
+pub const STALE_AFTER_DAYS: i64 = 7;
+
+/// Whether the user has to do something about the backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupHealth {
+    /// Nothing to report.
+    Ok,
+    /// The latest attempt failed.
+    Failed,
+    /// There is a backup, but the data changed since and it is getting old.
+    Stale,
+    /// There is data worth keeping and it was never backed up.
+    Never,
+}
+
+/// The state of the backups, shown as a notice in the application.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStatus {
+    pub health: BackupHealth,
+    /// When the data was last known to be in a backup file.
+    pub last_success_at: Option<String>,
+    /// Why the latest attempt failed.
+    pub error: Option<String>,
+}
+
+/// Record a completed backup.
+pub fn record_success(conn: &Connection, info: &BackupInfo) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO backup_history(destination, file_path, sha256, size_bytes, result, created_at)
+         VALUES (?1, ?1, ?2, ?3, 'success', ?4)",
+        params![info.file_path, info.sha256, info.size_bytes as i64, now()],
+    )?;
+    Ok(())
+}
+
+/// Record a backup that could not be completed, with the reason.
+pub fn record_failure(conn: &Connection, destination: &Path, error: &AppError) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO backup_history(destination, file_path, result, error, created_at)
+         VALUES (?1, ?1, 'failed', ?2, ?3)",
+        params![
+            destination.to_string_lossy().to_string(),
+            error.to_string(),
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Work out whether the user should be told about the backups.
+///
+/// A restore counts as a backup: right after it, the data is what the restored
+/// file holds.
+pub fn status(conn: &Connection, at: DateTime<Utc>) -> AppResult<BackupStatus> {
+    let latest: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT result, error FROM backup_history ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let last_success_at: Option<String> = conn
+        .query_row(
+            "SELECT created_at FROM backup_history WHERE result IN ('success', 'restore')
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (first_entry, last_change): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT MIN(created_at), MAX(updated_at) FROM (
+             SELECT created_at, updated_at FROM invoices
+             UNION ALL
+             SELECT created_at, updated_at FROM products
+         )",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    let is_old = |time: DateTime<Utc>| at - time >= Duration::days(STALE_AFTER_DAYS);
+    let last_success = parse_timestamp(last_success_at.as_deref());
+
+    let (health, error) = match latest {
+        Some((result, error)) if result == "failed" => (BackupHealth::Failed, error),
+        _ => {
+            let health = match last_success {
+                Some(success)
+                    if is_old(success)
+                        && parse_timestamp(last_change.as_deref())
+                            .is_some_and(|change| change > success) =>
+                {
+                    BackupHealth::Stale
+                }
+                None if parse_timestamp(first_entry.as_deref()).is_some_and(is_old) => {
+                    BackupHealth::Never
+                }
+                _ => BackupHealth::Ok,
+            };
+            (health, None)
+        }
+    };
+
+    Ok(BackupStatus {
+        health,
+        last_success_at,
+        error,
+    })
+}
+
+fn parse_timestamp(text: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// The names this application gives its own backup files.
+const BACKUP_PREFIXES: [&str; 3] = ["invoice-autobackup-", "invoice-backup-", "pre-restore-"];
+
 /// Remove old backups, keeping only the most recent `retention` files.
+///
+/// The user may pick any folder for the backups, so only the files this
+/// application named are touched; another `.zip` in there is not ours.
 pub fn prune_backups(destination: &Path, retention: usize) -> AppResult<usize> {
     if retention == 0 {
         return Ok(0);
@@ -329,6 +454,13 @@ pub fn prune_backups(destination: &Path, retention: usize) -> AppResult<usize> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !BACKUP_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             continue;
         }
         if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
@@ -468,10 +600,103 @@ mod tests {
     fn prunes_old_backups() {
         let dir = temp_dir("prune");
         for index in 0..5 {
-            std::fs::write(dir.join(format!("b{index}.zip")), b"x").unwrap();
+            std::fs::write(dir.join(format!("invoice-backup-{index}.zip")), b"x").unwrap();
         }
         let removed = prune_backups(&dir, 2).unwrap();
         assert_eq!(removed, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pruning_leaves_files_of_the_user_alone() {
+        let dir = temp_dir("prune-foreign");
+        std::fs::write(dir.join("صور العائلة.zip"), b"x").unwrap();
+        for index in 0..3 {
+            std::fs::write(dir.join(format!("invoice-autobackup-{index}.zip")), b"x").unwrap();
+        }
+        assert_eq!(prune_backups(&dir, 1).unwrap(), 2);
+        assert!(dir.join("صور العائلة.zip").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn add_product(conn: &Connection, at: DateTime<Utc>) {
+        conn.execute(
+            "INSERT INTO products(name, normalized_name, base_price_minor, created_at, updated_at)
+             VALUES ('صنف', 'صنف', 100, ?1, ?1)",
+            [at.to_rfc3339()],
+        )
+        .unwrap();
+    }
+
+    fn add_attempt(conn: &Connection, result: &str, at: DateTime<Utc>) {
+        conn.execute(
+            "INSERT INTO backup_history(destination, file_path, result, created_at)
+             VALUES ('d', 'f', ?1, ?2)",
+            params![result, at.to_rfc3339()],
+        )
+        .unwrap();
+    }
+
+    fn health(conn: &Connection, at: DateTime<Utc>) -> BackupHealth {
+        status(conn, at).unwrap().health
+    }
+
+    #[test]
+    fn data_that_was_never_backed_up_is_reported_after_a_week() {
+        let conn = open_in_memory().unwrap();
+        let start = Utc::now();
+        // An empty application has nothing to lose.
+        assert_eq!(health(&conn, start + Duration::days(90)), BackupHealth::Ok);
+
+        add_product(&conn, start);
+        assert_eq!(health(&conn, start + Duration::days(6)), BackupHealth::Ok);
+        assert_eq!(
+            health(&conn, start + Duration::days(7)),
+            BackupHealth::Never
+        );
+    }
+
+    #[test]
+    fn an_old_backup_is_reported_only_when_the_data_changed_since() {
+        let conn = open_in_memory().unwrap();
+        let start = Utc::now();
+        add_product(&conn, start);
+        add_attempt(&conn, "success", start + Duration::hours(1));
+        assert_eq!(health(&conn, start + Duration::days(60)), BackupHealth::Ok);
+
+        add_product(&conn, start + Duration::days(2));
+        assert_eq!(health(&conn, start + Duration::days(3)), BackupHealth::Ok);
+        assert_eq!(
+            health(&conn, start + Duration::days(60)),
+            BackupHealth::Stale
+        );
+
+        add_attempt(&conn, "restore", start + Duration::days(60));
+        assert_eq!(health(&conn, start + Duration::days(90)), BackupHealth::Ok);
+    }
+
+    #[test]
+    fn a_failed_backup_is_reported_with_its_reason_until_one_succeeds() {
+        let dir = temp_dir("status-failed");
+        let conn = open_in_memory().unwrap();
+        // A file where the folder should be, so the folder cannot be created.
+        let blocked = dir.join("not-a-folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let target = blocked.join("invoice-backup-1.zip");
+        let error = create_backup(&conn, &target, None).unwrap_err();
+        record_failure(&conn, &target, &error).unwrap();
+
+        let failed = status(&conn, Utc::now()).unwrap();
+        assert_eq!(failed.health, BackupHealth::Failed);
+        assert_eq!(failed.error, Some(error.to_string()));
+        assert!(failed.last_success_at.is_none());
+
+        let info = create_backup(&conn, &dir.join("invoice-backup-2.zip"), None).unwrap();
+        record_success(&conn, &info).unwrap();
+        let recovered = status(&conn, Utc::now()).unwrap();
+        assert_eq!(recovered.health, BackupHealth::Ok);
+        assert!(recovered.error.is_none());
+        assert!(recovered.last_success_at.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

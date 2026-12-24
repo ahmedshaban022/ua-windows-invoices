@@ -143,6 +143,34 @@ Legend:
 * 🟡 Printing and exporting an invoice after editing it uses the unchanged
   export path, and was not repeated on a physical machine.
 
+### Search, exports, backup notice and shortcuts (added in 1.3.0) — ✅ / 🟡
+
+* The history search uses the Arabic normalization of the catalog, through SQL
+  functions registered in `db::open`. It also looks in the item names and, for
+  three digits or more, in the phone. Verified by the `history_search_*` tests
+  of `services::invoicing`.
+* `excel_export_invoices` writes every invoice the filter matches and a row of
+  totals summed in minor units. Verified by
+  `services::excel_io::tests::exports_every_matching_invoice_with_totals`.
+* `export_invoice_pdf_to_folder` never replaces a file. Every export now takes
+  the export lock before it renders, so two exports cannot mix their documents.
+  Verified on Windows in the real application: six invoices exported at the
+  same time, each PDF read back with its own number and total.
+* `backup_status` reports a failed, outdated or missing backup, and pruning
+  deletes only the files the application named. Verified by the
+  `services::backup` tests, and in the real application with a backup folder
+  that cannot be created.
+* `add_line_product` adds a typed line to the catalog once. Verified by the
+  `services::catalog` tests.
+* The interface is covered by `tests/e2e/productivity.spec.ts`.
+* The catalog export used to stop at 200 products; it now writes all of them
+  (`exports_the_whole_catalog_not_just_a_page`).
+* Prices are read by one function on each side, held to the same table of
+  examples in `domain::money` and `src/test/format.test.ts`.
+* 🟡 The shortcuts were sent to the real webview by a test driver. Pressing
+  them on a physical keyboard, with the Arabic layout active, still needs a
+  human, and so do the native file dialogs.
+
 ## 9. PDF / PNG / JPG / print — 🟡
 
 * One canonical React component (`src/components/InvoiceDocument.tsx`) renders
@@ -235,7 +263,7 @@ owner does not assume they are proven:
 
 ### Rust (`cargo test --manifest-path src-tauri/Cargo.toml`)
 
-**105 tests pass** (104 unit + 1 integration). The breakdown below dates from
+**122 tests pass** (121 unit + 1 integration). The breakdown below dates from
 1.0.0; `cargo test` prints the current one.
 
 ```
@@ -268,12 +296,13 @@ search for "كامل" took 1.3013ms
 
 ### Frontend unit tests (`npm run test:unit`)
 
-**6 tests pass** — `src/test/arabic.test.ts`: digit conversion, Arabic
-normalization and FTS query quoting.
+**9 tests pass** — `src/test/arabic.test.ts`: digit conversion, Arabic
+normalization and FTS query quoting; `src/test/shortcuts.test.ts`: the keyboard
+shortcuts; `src/test/format.test.ts`: typed amounts.
 
 ### End-to-end tests (`npm run test:e2e`)
 
-**28 tests pass** — they drive the real UI in a browser against the in-memory
+**37 tests pass** — they drive the real UI in a browser against the in-memory
 mock backend. `tests/e2e/edit-invoice.spec.ts` (10) covers editing, drafts and
 recovery of unsaved edits. `tests/e2e/app.spec.ts` (18) covers, among others:
 

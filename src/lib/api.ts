@@ -13,6 +13,7 @@ import type {
   AppSettings,
   BackupFile,
   BackupInfo,
+  BackupStatus,
   BackupValidation,
   BrandLogo,
   ComputedInvoice,
@@ -25,6 +26,7 @@ import type {
   InvoiceFilter,
   InvoiceInput,
   InvoicePage,
+  LineProduct,
   MatchStrategy,
   Product,
   ProductInput,
@@ -84,6 +86,10 @@ export const listProducts = (query: string, page = 1, pageSize = 25, includeDele
 export const getProduct = (id: number) => invoke<Product | null>("get_product", { id });
 
 export const createProduct = (input: ProductInput) => invoke<Product>("create_product", { input });
+
+/** Add an invoice line to the catalog; the price goes as typed, Rust parses it. */
+export const addLineProduct = (name: string, unitPrice: string) =>
+  invoke<LineProduct>("add_line_product", { name, unitPrice });
 
 export const updateProduct = (id: number, input: ProductInput) =>
   invoke<Product>("update_product", { id, input });
@@ -173,6 +179,10 @@ export const excelApply = (
 export const excelExport = (path: string, query: string) =>
   invoke<number>("excel_export", { path, query });
 
+/** Export every invoice the history filter matches, whatever page is shown. */
+export const excelExportInvoices = (path: string, filter: InvoiceFilter) =>
+  invoke<number>("excel_export_invoices", { path, filter });
+
 export const excelWriteTemplate = (path: string) => invoke<void>("excel_write_template", { path });
 
 /* -------------------------------------------------------------------- backup */
@@ -191,6 +201,8 @@ export const pruneBackups = (retention?: number) =>
   invoke<number>("prune_backups", { retention: retention ?? null });
 
 export const lastBackup = () => invoke<string | null>("last_backup");
+
+export const backupStatus = () => invoke<BackupStatus>("backup_status");
 
 /* -------------------------------------------------------------------- export */
 
@@ -212,6 +224,10 @@ export const previewDocument = (payload: {
 
 export const exportInvoicePdf = (invoiceId: number, path: string) =>
   invoke<string>("export_invoice_pdf", { invoiceId, path });
+
+/** Export one invoice as a PDF named after its number; returns the path. */
+export const exportInvoicePdfToFolder = (invoiceId: number, directory: string) =>
+  invoke<string>("export_invoice_pdf_to_folder", { invoiceId, directory });
 
 export const printInvoice = (invoiceId: number) => invoke<void>("print_invoice", { invoiceId });
 

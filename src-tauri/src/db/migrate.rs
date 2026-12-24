@@ -26,6 +26,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0004_invoice_edited_at.sql",
         include_str!("migrations/0004_invoice_edited_at.sql"),
     ),
+    (
+        5,
+        "0005_backup_error.sql",
+        include_str!("migrations/0005_backup_error.sql"),
+    ),
 ];
 
 /// Apply all pending migrations.
@@ -78,7 +83,7 @@ mod tests {
     fn migrations_apply_to_empty_database() {
         let conn = Connection::open_in_memory().unwrap();
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(current_version(&conn).unwrap(), 5);
 
         // Core tables exist.
         for table in [
@@ -108,7 +113,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         run(&conn).unwrap();
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(current_version(&conn).unwrap(), 5);
     }
 
     #[test]
@@ -165,7 +170,7 @@ mod tests {
         .unwrap();
 
         run(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(current_version(&conn).unwrap(), 5);
 
         // The old invoice keeps its total and gains an empty discount.
         let row: (i64, String, i64, i64) = conn

@@ -9,6 +9,8 @@
 //! Only one print job may run per webview at a time, so exports are serialized
 //! behind a mutex.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::domain::error::{AppError, AppResult};
@@ -172,9 +174,39 @@ pub fn pdf_file_name(invoice_number: &str) -> String {
     format!("{safe}.pdf")
 }
 
+/// A path for `file_name` in `directory` that is not taken yet.
+///
+/// Exporting several invoices never asks about each file, so it must never
+/// replace one either: a taken name gets a number, like Windows does.
+pub fn available_path(directory: &Path, file_name: &str) -> PathBuf {
+    let first = directory.join(file_name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, extension) = file_name.rsplit_once('.').unwrap_or((file_name, ""));
+    (2u32..)
+        .map(|index| directory.join(format!("{stem} ({index}).{extension}")))
+        .find(|path| !path.exists())
+        .unwrap_or(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_file_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("ua-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "INV-000001.pdf";
+
+        assert_eq!(available_path(&dir, name), dir.join(name));
+        std::fs::write(dir.join(name), b"x").unwrap();
+        assert_eq!(available_path(&dir, name), dir.join("INV-000001 (2).pdf"));
+        std::fs::write(dir.join("INV-000001 (2).pdf"), b"x").unwrap();
+        assert_eq!(available_path(&dir, name), dir.join("INV-000001 (3).pdf"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a4_dimensions_are_correct() {

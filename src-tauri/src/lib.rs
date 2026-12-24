@@ -51,7 +51,7 @@ pub fn run() {
             .build()?;
 
             // Optional automatic backup at launch (FR-09).
-            run_auto_backup(app.handle());
+            commands::backup::run_auto_backup(app.handle());
 
             Ok(())
         })
@@ -66,6 +66,7 @@ pub fn run() {
             commands::products::suggest_products,
             commands::products::count_products,
             commands::products::parse_amount,
+            commands::products::add_line_product,
             // Invoices
             commands::invoices::list_invoices,
             commands::invoices::get_invoice,
@@ -97,6 +98,7 @@ pub fn run() {
             commands::excel::excel_dry_run,
             commands::excel::excel_apply,
             commands::excel::excel_export,
+            commands::excel::excel_export_invoices,
             commands::excel::excel_write_template,
             // Backup
             commands::backup::create_backup,
@@ -105,10 +107,12 @@ pub fn run() {
             commands::backup::list_backups,
             commands::backup::prune_backups,
             commands::backup::last_backup,
+            commands::backup::backup_status,
             // Export
             commands::export::invoice_document,
             commands::export::preview_document,
             commands::export::export_invoice_pdf,
+            commands::export::export_invoice_pdf_to_folder,
             commands::export::print_invoice,
             commands::export::export_invoice_images,
             commands::export::open_containing_folder,
@@ -121,33 +125,4 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("تعذّر تشغيل التطبيق");
-}
-
-/// Create an automatic backup when the feature is enabled in Settings.
-fn run_auto_backup(app: &tauri::AppHandle) {
-    let state = app.state::<AppState>();
-    let settings = match state.settings() {
-        Ok(settings) => settings,
-        Err(_) => return,
-    };
-    if !settings.auto_backup_enabled {
-        return;
-    }
-
-    let folder = if settings.backup_location.trim().is_empty() {
-        state.paths.backups.clone()
-    } else {
-        std::path::PathBuf::from(settings.backup_location.trim())
-    };
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let target = folder.join(format!("invoice-autobackup-{stamp}.zip"));
-
-    let result = state
-        .with_conn(|conn| services::backup::create_backup(conn, &target, Some(&state.paths.brand)));
-    if result.is_ok() {
-        let _ = services::backup::prune_backups(
-            &folder,
-            settings.auto_backup_retention.max(1) as usize,
-        );
-    }
 }

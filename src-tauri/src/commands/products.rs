@@ -4,7 +4,7 @@ use tauri::State;
 
 use crate::domain::error::{AppError, AppResult};
 use crate::services::catalog::{
-    self, Product, ProductInput, ProductPage, ProductSuggestion, COMBOBOX_LIMIT,
+    self, LineProduct, Product, ProductInput, ProductPage, ProductSuggestion, COMBOBOX_LIMIT,
 };
 use crate::state::AppState;
 
@@ -34,6 +34,17 @@ pub fn get_product(state: State<'_, AppState>, id: i64) -> AppResult<Option<Prod
 #[tauri::command]
 pub fn create_product(state: State<'_, AppState>, input: ProductInput) -> AppResult<Product> {
     state.with_conn(|conn| catalog::create(conn, &input))
+}
+
+/// Add an invoice line that was typed by hand to the catalog.
+#[tauri::command]
+pub fn add_line_product(
+    state: State<'_, AppState>,
+    name: String,
+    unit_price: String,
+) -> AppResult<LineProduct> {
+    let currency = state.currency()?;
+    state.with_conn(|conn| catalog::add_from_line(conn, &name, &unit_price, &currency))
 }
 
 /// Update a product.

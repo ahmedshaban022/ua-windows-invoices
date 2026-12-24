@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::now;
 use crate::domain::arabic::normalize_search;
 use crate::domain::error::{AppError, AppResult};
+use crate::domain::money::{parse_price, Currency};
 
 /// A product as shown in the catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +105,58 @@ pub fn create(conn: &Connection, input: &ProductInput) -> AppResult<Product> {
     get(conn, id)?.ok_or_else(|| AppError::internal("تعذّر إنشاء المنتج"))
 }
 
+/// The product behind an invoice line that was typed by hand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineProduct {
+    pub product: Product,
+    /// False when the catalog already held a product with this name.
+    pub created: bool,
+}
+
+/// Add an invoice line to the catalog, with its unit price as the base price.
+///
+/// A product that is already there under the same name, whatever its spelling
+/// variant, is returned as it is: the price of one invoice line never changes
+/// the catalog (FR-03).
+pub fn add_from_line(
+    conn: &Connection,
+    name: &str,
+    unit_price: &str,
+    currency: &Currency,
+) -> AppResult<LineProduct> {
+    let existing = conn
+        .query_row(
+            "SELECT id, name, sku, base_price_minor, deleted_at, created_at, updated_at
+             FROM products WHERE normalized_name = ?1 AND deleted_at IS NULL
+             ORDER BY id LIMIT 1",
+            [normalize_search(name)],
+            map_product,
+        )
+        .optional()?;
+    if let Some(product) = existing {
+        return Ok(LineProduct {
+            product,
+            created: false,
+        });
+    }
+
+    let base_price_minor = parse_price(unit_price, currency)
+        .ok_or_else(|| AppError::validation("اكتب سعر وحدة صحيحًا قبل إضافة الصنف"))?;
+    let product = create(
+        conn,
+        &ProductInput {
+            name: name.to_string(),
+            base_price_minor,
+            sku: None,
+        },
+    )?;
+    Ok(LineProduct {
+        product,
+        created: true,
+    })
+}
+
 /// Fetch a single product.
 pub fn get(conn: &Connection, id: i64) -> AppResult<Option<Product>> {
     let product = conn
@@ -173,8 +226,27 @@ pub fn search(
     page_size: i64,
     include_deleted: bool,
 ) -> AppResult<ProductPage> {
-    let page = page.max(1);
-    let page_size = page_size.clamp(1, 200);
+    find(
+        conn,
+        query,
+        page.max(1),
+        page_size.clamp(1, 200),
+        include_deleted,
+    )
+}
+
+/// Every live product the query matches, without paging.
+pub fn search_all(conn: &Connection, query: &str) -> AppResult<Vec<Product>> {
+    Ok(find(conn, query, 1, i64::MAX, false)?.items)
+}
+
+fn find(
+    conn: &Connection,
+    query: &str,
+    page: i64,
+    page_size: i64,
+    include_deleted: bool,
+) -> AppResult<ProductPage> {
     let trimmed = query.trim();
     let normalized = normalize_search(trimmed);
 
@@ -471,5 +543,44 @@ mod tests {
 
         assert_eq!(search(&conn, "جديد", 1, 25, false).unwrap().total, 1);
         assert_eq!(search(&conn, "قديم", 1, 25, false).unwrap().total, 0);
+    }
+
+    #[test]
+    fn a_typed_line_is_added_to_the_catalog_once() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+
+        let added = add_from_line(&conn, " مدرسة خشب ", "١٢٫٥", &egp).unwrap();
+        assert!(added.created);
+        assert_eq!(added.product.name, "مدرسة خشب");
+        assert_eq!(added.product.base_price_minor, 1250);
+
+        // The same item in another spelling: the stored one wins, price included.
+        let again = add_from_line(&conn, "مدرسه  خشب", "99", &egp).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.product.id, added.product.id);
+        assert_eq!(again.product.base_price_minor, 1250);
+        assert_eq!(count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_line_without_a_name_or_a_price_is_not_added() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        assert!(add_from_line(&conn, "صنف", "", &egp).is_err());
+        assert!(add_from_line(&conn, "صنف", "abc", &egp).is_err());
+        assert!(add_from_line(&conn, "  ", "10", &egp).is_err());
+        assert_eq!(count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_deleted_product_does_not_block_adding_the_line() {
+        let conn = open_in_memory().unwrap();
+        let egp = Currency::egp();
+        let first = add_from_line(&conn, "صنف", "10", &egp).unwrap();
+        soft_delete(&conn, first.product.id).unwrap();
+        let second = add_from_line(&conn, "صنف", "20", &egp).unwrap();
+        assert!(second.created);
+        assert_eq!(second.product.base_price_minor, 2000);
     }
 }

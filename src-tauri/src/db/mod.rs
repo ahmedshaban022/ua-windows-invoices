@@ -4,8 +4,10 @@ pub mod migrate;
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::Connection;
 
+use crate::domain::arabic::normalize_search;
 use crate::domain::error::{AppError, AppResult};
 
 /// Resolved on-disk locations for user data.
@@ -75,6 +77,7 @@ pub fn open(path: &Path) -> AppResult<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
 
+    register_functions(&conn)?;
     migrate::run(&conn)?;
     Ok(conn)
 }
@@ -83,8 +86,38 @@ pub fn open(path: &Path) -> AppResult<Connection> {
 pub fn open_in_memory() -> AppResult<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    register_functions(&conn)?;
     migrate::run(&conn)?;
     Ok(conn)
+}
+
+/// Make the search helpers callable from SQL.
+///
+/// * `normalize_search(text)` is the Arabic normalization the catalog uses, so
+///   the invoice history matches "أحمد" when the user types "احمد".
+/// * `digits_only(text)` compares phone numbers whatever separators they were
+///   typed with.
+///
+/// Both return NULL for NULL, like the built-in text functions.
+fn register_functions(conn: &Connection) -> AppResult<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("normalize_search", 1, flags, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .map(|text| normalize_search(&text)))
+    })?;
+    conn.create_scalar_function("digits_only", 1, flags, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|text| digits_only(&text)))
+    })?;
+    Ok(())
+}
+
+/// The digits of a text as ASCII, with everything else dropped.
+pub fn digits_only(text: &str) -> String {
+    normalize_search(text)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect()
 }
 
 /// Current UTC timestamp in RFC 3339, used for all `*_at` columns.

@@ -38,12 +38,35 @@ pub async fn export_invoice_pdf(
     path: String,
 ) -> AppResult<String> {
     let document = load_document(&app, invoice_id)?;
-    let host = render_host(&app)?;
-    render_document(&host, &document).await?;
-
-    let _guard = export::acquire_export_lock().await?;
-    export::windows::print_to_pdf(&host, Path::new(&path)).await?;
+    write_pdf(&app, &document, Path::new(&path)).await?;
     Ok(path)
+}
+
+/// Create the PDF of one invoice in a folder, named after its number.
+///
+/// Exporting several invoices calls this once for each of them. A file that is
+/// already in the folder is kept; the written path is returned.
+#[tauri::command]
+pub async fn export_invoice_pdf_to_folder(
+    app: AppHandle,
+    invoice_id: i64,
+    directory: String,
+) -> AppResult<String> {
+    let document = load_document(&app, invoice_id)?;
+    let name = export::pdf_file_name(&document.invoice_number);
+    let path = export::available_path(Path::new(&directory), &name);
+    write_pdf(&app, &document, &path).await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Render the document and write it as a PDF.
+async fn write_pdf(app: &AppHandle, document: &InvoiceDocument, path: &Path) -> AppResult<()> {
+    let host = render_host(app)?;
+    // Taken before rendering: every export shares the one render host, and
+    // another export must not replace the document before it is captured.
+    let _guard = export::acquire_export_lock().await?;
+    render_document(&host, document).await?;
+    export::windows::print_to_pdf(&host, path).await
 }
 
 /// Open the native Windows printer dialog for the invoice.
@@ -51,9 +74,8 @@ pub async fn export_invoice_pdf(
 pub async fn print_invoice(app: AppHandle, invoice_id: i64) -> AppResult<()> {
     let document = load_document(&app, invoice_id)?;
     let host = render_host(&app)?;
-    render_document(&host, &document).await?;
-
     let _guard = export::acquire_export_lock().await?;
+    render_document(&host, &document).await?;
     export::windows::show_print_dialog(&host).await?;
     Ok(())
 }
@@ -72,9 +94,8 @@ pub async fn export_invoice_images(
     let scale = scale.unwrap_or(2.0).clamp(1.0, 4.0);
 
     let host = render_host(&app)?;
-    render_document(&host, &document).await?;
-
     let _guard = export::acquire_export_lock().await?;
+    render_document(&host, &document).await?;
 
     let mut pages = export::windows::capture_pages(&host, scale).await?;
     if pages.is_empty() || export::is_blank_png(&pages[0]) {

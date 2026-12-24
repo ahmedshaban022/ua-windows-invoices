@@ -7,7 +7,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::db::now;
+use crate::db::{digits_only, now};
+use crate::domain::arabic::normalize_search;
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::invoice::{compute_invoice, DiscountInput, InvoiceLineInput, SellerSnapshot};
 use crate::domain::money::Currency;
@@ -483,22 +484,9 @@ fn map_invoice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Invoice> {
 pub fn list(conn: &Connection, filter: &InvoiceFilter) -> AppResult<InvoicePage> {
     let page = filter.page.unwrap_or(1).max(1);
     let page_size = filter.page_size.unwrap_or(25).clamp(1, 200);
-    let query = filter.query.trim().to_string();
-    let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+    let (where_sql, params) = build_where(filter);
 
-    let status = filter.status.unwrap_or(InvoiceStatus::Issued);
-    let mut where_sql = "WHERE deleted_at IS NULL AND status = ?1".to_string();
-    let mut params = vec![rusqlite::types::Value::Text(status.as_str().to_string())];
-    if !query.is_empty() {
-        params.push(rusqlite::types::Value::Text(like));
-        where_sql.push_str(
-            " AND (customer_name LIKE ?2 ESCAPE '\\' OR invoice_number LIKE ?2 ESCAPE '\\')",
-        );
-    }
-
-    let date_clause = build_date_clause(filter, &mut params);
-
-    let total_sql = format!("SELECT COUNT(*) FROM invoices {where_sql}{date_clause}");
+    let total_sql = format!("SELECT COUNT(*) FROM invoices {where_sql}");
     let mut count_stmt = conn.prepare(&total_sql)?;
     let total: i64 =
         count_stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
@@ -507,7 +495,7 @@ pub fn list(conn: &Connection, filter: &InvoiceFilter) -> AppResult<InvoicePage>
         "SELECT id, invoice_number, invoice_date, customer_name, customer_phone, notes,
                 terms_json, status, seller_snapshot_json, total_minor, deleted_at, created_at, updated_at,
                 discount_kind, discount_value, discount_minor, edited_at
-         FROM invoices {where_sql}{date_clause}
+         FROM invoices {where_sql}
          ORDER BY invoice_date DESC, id DESC LIMIT ? OFFSET ?"
     );
     let mut list_params = params.clone();
@@ -529,6 +517,72 @@ pub fn list(conn: &Connection, filter: &InvoiceFilter) -> AppResult<InvoicePage>
         page,
         page_size,
     })
+}
+
+/// Every invoice the filter matches, newest first and without paging.
+///
+/// The lines are not loaded: the history export needs the totals only.
+pub fn find_all(conn: &Connection, filter: &InvoiceFilter) -> AppResult<Vec<Invoice>> {
+    let (where_sql, params) = build_where(filter);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, invoice_number, invoice_date, customer_name, customer_phone, notes,
+                terms_json, status, seller_snapshot_json, total_minor, deleted_at, created_at, updated_at,
+                discount_kind, discount_value, discount_minor, edited_at
+         FROM invoices {where_sql}
+         ORDER BY invoice_date DESC, id DESC"
+    ))?;
+    let invoices = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), map_invoice)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(invoices)
+}
+
+/// The fewest digits that are searched for as a part of a phone number. A
+/// shorter number would match nearly every phone in the history.
+const MIN_PHONE_DIGITS: usize = 3;
+
+/// The query as a phone number, when that is what it looks like.
+fn phone_query(query: &str) -> Option<String> {
+    let looks_like_phone = query
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '+' | '(' | ')'));
+    let digits = digits_only(query);
+    (looks_like_phone && digits.len() >= MIN_PHONE_DIGITS).then_some(digits)
+}
+
+/// The WHERE clause of the history filter, with its parameters.
+///
+/// The text is looked for in the customer name, the invoice number, the names
+/// of the items and, when it is a number, the customer's phone.
+fn build_where(filter: &InvoiceFilter) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+
+    let status = filter.status.unwrap_or(InvoiceStatus::Issued);
+    let mut clause = "WHERE deleted_at IS NULL AND status = ?1".to_string();
+    let mut params = vec![Value::Text(status.as_str().to_string())];
+
+    let query = normalize_search(&filter.query);
+    if !query.is_empty() {
+        let phone = phone_query(&query);
+        params.push(Value::Text(query));
+        // `instr` rather than `LIKE`: the text has no wildcards to escape.
+        clause.push_str(
+            " AND (instr(normalize_search(customer_name), ?2) > 0
+                   OR instr(normalize_search(invoice_number), ?2) > 0
+                   OR EXISTS (SELECT 1 FROM invoice_items
+                              WHERE invoice_items.invoice_id = invoices.id
+                                AND instr(normalize_search(name_snapshot), ?2) > 0)",
+        );
+        if let Some(digits) = phone {
+            params.push(Value::Text(digits));
+            clause.push_str(" OR instr(digits_only(customer_phone), ?3) > 0");
+        }
+        clause.push(')');
+    }
+
+    let dates = build_date_clause(filter, &mut params);
+    clause.push_str(&dates);
+    (clause, params)
 }
 
 fn build_date_clause(filter: &InvoiceFilter, params: &mut Vec<rusqlite::types::Value>) -> String {
@@ -899,6 +953,102 @@ mod tests {
 
         let page = list(&conn, &InvoiceFilter::default()).unwrap();
         assert_eq!(page.total, 1);
+    }
+
+    /// Issue an invoice for the search tests and return it.
+    fn issue_for(
+        conn: &Connection,
+        customer: &str,
+        phone: &str,
+        item: &str,
+        date: &str,
+    ) -> Invoice {
+        let egp = Currency::egp();
+        let mut input = input();
+        input.customer_name = customer.into();
+        input.customer_phone = Some(phone.into());
+        input.invoice_date = date.into();
+        input.lines = vec![line("بند ثابت", "1", "10"), line(item, "1", "20")];
+        let draft = create_draft(conn, &input, &egp, &seller()).unwrap();
+        issue(conn, draft.id, &egp, &seller()).unwrap()
+    }
+
+    /// The customers the history finds for a query.
+    fn found(conn: &Connection, query: &str) -> Vec<String> {
+        let filter = InvoiceFilter {
+            query: query.into(),
+            ..Default::default()
+        };
+        let page = list(conn, &filter).unwrap();
+        assert_eq!(page.total as usize, page.items.len());
+        page.items.into_iter().map(|i| i.customer_name).collect()
+    }
+
+    #[test]
+    fn history_search_ignores_arabic_spelling_variants() {
+        let conn = open_in_memory().unwrap();
+        issue_for(&conn, "أحمد مصطفى", "01001234567", "مدرسة", "2026-10-01");
+        issue_for(&conn, "سارة", "01119876543", "كرسي", "2026-10-02");
+
+        for query in ["احمد", "آحمد", "أَحْمَد", "مصطفي", "  احمد   مصطفى "]
+        {
+            assert_eq!(found(&conn, query), ["أحمد مصطفى"], "query {query}");
+        }
+        assert_eq!(found(&conn, "inv-٠٠٠٠٠٢"), ["سارة"]);
+    }
+
+    #[test]
+    fn history_search_finds_an_item_once_per_invoice() {
+        let conn = open_in_memory().unwrap();
+        issue_for(&conn, "عميل أول", "01001234567", "مدرسة خشب", "2026-10-01");
+        issue_for(&conn, "عميل ثان", "01119876543", "كرسي", "2026-10-02");
+
+        assert_eq!(found(&conn, "مدرسه"), ["عميل أول"]);
+        // Both invoices carry this one; each is listed a single time.
+        assert_eq!(found(&conn, "بند ثابت"), ["عميل ثان", "عميل أول"]);
+    }
+
+    #[test]
+    fn history_search_finds_a_phone_however_it_is_typed() {
+        let conn = open_in_memory().unwrap();
+        issue_for(&conn, "عميل أول", "0100-123 4567", "أ", "2026-10-01");
+        issue_for(&conn, "عميل ثان", "01119876543", "ب", "2026-10-02");
+
+        for query in ["01001234567", "0100 123", "٠١٠٠١٢٣", "4567"] {
+            assert_eq!(found(&conn, query), ["عميل أول"], "query {query}");
+        }
+        // Too short to be a phone, and no invoice number carries it either.
+        assert!(found(&conn, "98").is_empty());
+    }
+
+    #[test]
+    fn history_search_takes_wildcards_literally() {
+        let conn = open_in_memory().unwrap();
+        issue_for(&conn, "خصم 50% نقدا", "01001234567", "أ", "2026-10-01");
+        issue_for(&conn, "عميل عادي", "01119876543", "ب", "2026-10-02");
+
+        assert_eq!(found(&conn, "50%"), ["خصم 50% نقدا"]);
+        assert!(found(&conn, "_").is_empty());
+        assert!(found(&conn, "\\").is_empty());
+    }
+
+    #[test]
+    fn find_all_applies_the_filter_and_is_not_paged() {
+        let conn = open_in_memory().unwrap();
+        for day in 1..=28 {
+            let date = format!("2026-10-{day:02}");
+            issue_for(&conn, "عميل", "01001234567", "أ", &date);
+        }
+        let filter = InvoiceFilter {
+            query: "عميل".into(),
+            date_from: Some("2026-10-02".into()),
+            page_size: Some(1),
+            ..Default::default()
+        };
+        let all = find_all(&conn, &filter).unwrap();
+        assert_eq!(all.len(), 27);
+        assert_eq!(all[0].invoice_date, "2026-10-28");
+        assert_eq!(list(&conn, &filter).unwrap().total, 27);
     }
 
     /// What the user sends back after changing nearly everything.

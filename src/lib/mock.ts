@@ -8,9 +8,11 @@
  * The arithmetic mirrors the Rust domain layer exactly: money is an integer
  * count of minor units and quantities are integer thousandths.
  */
-import { normalizeDigits } from "./format";
+import { normalizeDigits, parseAmount } from "./format";
 import type {
   AppSettings,
+  BackupInfo,
+  BackupStatus,
   ComputedInvoice,
   DiscountInput,
   DiscountKind,
@@ -30,6 +32,14 @@ interface MockState {
   invoices: Invoice[];
   drafts: Map<string, unknown>;
   sequence: number;
+  backups: BackupAttempt[];
+}
+
+/** An entry of the backup history. */
+interface BackupAttempt {
+  result: "success" | "failed" | "restore";
+  createdAt: string;
+  error: string | null;
 }
 
 /** The payload the frontend sends to preview an unsaved invoice. */
@@ -101,6 +111,8 @@ const state: MockState = {
   invoices: [],
   drafts: new Map(),
   sequence: 1,
+  // The catalog above is old, so without a backup the notice would be due.
+  backups: [{ result: "success", createdAt: nowIso(), error: null }],
 };
 
 const STORAGE_KEY = "ua-invoice-mock-state";
@@ -110,6 +122,7 @@ interface PersistedState {
   invoices: Invoice[];
   drafts: [string, unknown][];
   sequence: number;
+  backups: BackupAttempt[];
 }
 
 /** Restore the mock state from `localStorage` so a page reload keeps it. */
@@ -123,6 +136,7 @@ function restore(): void {
     state.invoices = saved.invoices ?? [];
     state.drafts = new Map(saved.drafts ?? []);
     state.sequence = saved.sequence ?? 1;
+    state.backups = saved.backups ?? state.backups;
   } catch {
     // A corrupt entry simply starts from the defaults.
   }
@@ -137,6 +151,7 @@ function persist(): void {
       invoices: state.invoices,
       drafts: [...state.drafts.entries()],
       sequence: state.sequence,
+      backups: state.backups,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
@@ -211,19 +226,6 @@ function normalize(value: string): string {
     out += mapped.toLowerCase();
   }
   return out;
-}
-
-/** Parse a typed price into minor units (half-up). */
-function parsePrice(text: string, exponent = 2): number | null {
-  const cleaned = normalizeDigits(text).trim().replace(/٫/g, ".").replace(/[,\s]/g, "");
-  if (!/^\d*\.?\d*$/.test(cleaned)) return null;
-  const [intPart = "0", fracPart = ""] = cleaned.split(".");
-  const intValue = Number(intPart || "0");
-  if (!Number.isFinite(intValue)) return null;
-  const kept = fracPart.slice(0, exponent).padEnd(exponent, "0");
-  let minor = intValue * 10 ** exponent + Number(kept || "0");
-  if (fracPart.length > exponent && Number(fracPart[exponent]) >= 5) minor += 1;
-  return minor;
 }
 
 /** Parse a typed percentage into hundredths of a percent, e.g. "10.5" -> 1050. */
@@ -311,7 +313,7 @@ function applyDiscount(
     return { kind, value: percent, amountMinor: Math.max(amountMinor, 0) };
   }
 
-  const minor = parsePrice(text, state.settings.currencyExponent);
+  const minor = parseAmount(text, state.settings.currencyExponent);
   if (minor === null) throw new Error("قيمة الخصم غير صحيحة");
   return { kind, value: minor, amountMinor: Math.max(Math.min(minor, subtotal), 0) };
 }
@@ -323,7 +325,7 @@ function computeLines(
   const exponent = state.settings.currencyExponent;
   const computed = lines.map((line, index) => {
     const quantity = parseQuantity(line.quantity) ?? 0;
-    const price = parsePrice(line.unitPrice, exponent) ?? 0;
+    const price = parseAmount(line.unitPrice, exponent) ?? 0;
     // half-up on quantity * price, both integers.
     const numerator = quantity * price;
     const total = Math.floor(numerator / 1000) + (numerator % 1000 >= 500 ? 1 : 0);
@@ -394,6 +396,61 @@ function buildDocument(
         : null,
     totalDisplay: formatMinor(computed.totalMinor, settings.currencyExponent),
   };
+}
+
+/** The digits of a text, like `digits_only` on the Rust side. */
+function digitsOnly(value: string): string {
+  return normalize(value).replace(/[^0-9]/g, "");
+}
+
+/** Every invoice the history filter matches, newest first. */
+function findInvoices(filter: InvoiceFilter): Invoice[] {
+  const query = normalize(filter.query ?? "");
+  const status = filter.status ?? "issued";
+  const dateFrom = filter.dateFrom?.trim();
+  const dateTo = filter.dateTo?.trim();
+  // A short number would match nearly every phone, so it is not one.
+  const digits = digitsOnly(query);
+  const phone = /^[0-9 \-+()]+$/.test(query) && digits.length >= 3 ? digits : null;
+
+  return state.invoices
+    .filter((invoice) => {
+      if (invoice.deletedAt || invoice.status !== status) return false;
+      if (dateFrom && invoice.invoiceDate < dateFrom) return false;
+      if (dateTo && invoice.invoiceDate > dateTo) return false;
+      return (
+        query.length === 0 ||
+        normalize(invoice.customerName).includes(query) ||
+        normalize(invoice.invoiceNumber ?? "").includes(query) ||
+        invoice.lines.some((line) => normalize(line.name).includes(query)) ||
+        (phone !== null && digitsOnly(invoice.customerPhone ?? "").includes(phone))
+      );
+    })
+    .sort((a, b) => b.invoiceDate.localeCompare(a.invoiceDate) || b.id - a.id);
+}
+
+const STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Whether the backups need attention, like `services::backup::status`. */
+function backupStatus(): BackupStatus {
+  const latest = state.backups.at(-1);
+  const lastSuccessAt =
+    state.backups.filter((attempt) => attempt.result !== "failed").at(-1)?.createdAt ?? null;
+  if (latest?.result === "failed") {
+    return { health: "failed", lastSuccessAt, error: latest.error };
+  }
+
+  const entries = [...state.invoices, ...state.products];
+  const isOld = (time: number) => Date.now() - time >= STALE_AFTER_MS;
+  let health: BackupStatus["health"] = "ok";
+  if (lastSuccessAt) {
+    const success = Date.parse(lastSuccessAt);
+    const changed = entries.some((entry) => Date.parse(entry.updatedAt) > success);
+    if (isOld(success) && changed) health = "stale";
+  } else if (entries.some((entry) => isOld(Date.parse(entry.createdAt)))) {
+    health = "never";
+  }
+  return { health, lastSuccessAt, error: null };
 }
 
 function nowIso() {
@@ -562,6 +619,20 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
       persist();
       return Promise.resolve(product);
     }
+    case "add_line_product": {
+      const name = String(args.name ?? "").trim();
+      const existing = state.products.find(
+        (product) => !product.deletedAt && normalize(product.name) === normalize(name),
+      );
+      if (existing) return Promise.resolve({ product: existing, created: false });
+      const price = parseAmount(String(args.unitPrice ?? ""), state.settings.currencyExponent);
+      if (price === null) {
+        return Promise.reject(new Error("اكتب سعر وحدة صحيحًا قبل إضافة الصنف"));
+      }
+      return mockInvoke("create_product", { input: { name, basePriceMinor: price } }).then(
+        (product) => ({ product, created: true }),
+      );
+    }
     case "update_product": {
       const id = Number(args.id);
       const input = args.input as { name: string; basePriceMinor: number; sku?: string | null };
@@ -626,16 +697,7 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
     }
     case "list_invoices": {
       const filter = (args.filter ?? {}) as InvoiceFilter;
-      const query = normalize(String(filter.query ?? ""));
-      const status = filter.status ?? "issued";
-      const filtered = state.invoices.filter(
-        (invoice) =>
-          !invoice.deletedAt &&
-          invoice.status === status &&
-          (query.length === 0 ||
-            normalize(invoice.customerName).includes(query) ||
-            (invoice.invoiceNumber ?? "").includes(query)),
-      );
+      const filtered = findInvoices(filter);
       const page = filter.page ?? 1;
       const pageSize = filter.pageSize ?? 25;
       return Promise.resolve({
@@ -697,6 +759,34 @@ export function mockInvoke(command: string, args: Record<string, unknown> = {}):
         ),
       );
     }
+
+    case "excel_export_invoices": {
+      const count = findInvoices((args.filter ?? {}) as InvoiceFilter).length;
+      return count > 0
+        ? Promise.resolve(count)
+        : Promise.reject(new Error("لا توجد فواتير لتصديرها"));
+    }
+    case "export_invoice_pdf_to_folder": {
+      const invoice = state.invoices.find((item) => item.id === Number(args.invoiceId));
+      if (!invoice) return Promise.reject(new Error("الفاتورة غير موجودة"));
+      return Promise.resolve(`${String(args.directory)}\\${invoice.displayNumber}.pdf`);
+    }
+    case "open_containing_folder":
+      return Promise.resolve(undefined);
+
+    case "create_backup": {
+      const createdAt = nowIso();
+      state.backups.push({ result: "success", createdAt, error: null });
+      persist();
+      return Promise.resolve({
+        filePath: "invoice-backup.zip",
+        sha256: "",
+        sizeBytes: 1024,
+        createdAt,
+      } satisfies BackupInfo);
+    }
+    case "backup_status":
+      return Promise.resolve(backupStatus());
 
     case "list_drafts":
       return Promise.resolve(
@@ -788,4 +878,5 @@ export function resetMock() {
   state.invoices = [];
   state.drafts.clear();
   state.sequence = 1;
+  state.backups = [{ result: "success", createdAt: nowIso(), error: null }];
 }

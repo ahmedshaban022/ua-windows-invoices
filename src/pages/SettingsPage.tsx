@@ -15,6 +15,7 @@ import * as api from "../lib/api";
 import { applyBrandColor, DEFAULT_BRAND_COLOR } from "../lib/brand";
 import { formatBytes, formatTimestamp } from "../lib/format";
 import type { BackupFile } from "../lib/types";
+import { useBackupStatus } from "../state/backup";
 import { useSettings } from "../state/settings";
 import { toast } from "../state/toast";
 
@@ -76,6 +77,7 @@ export function SettingsPage() {
     } catch {
       setBackups([]);
     }
+    await useBackupStatus.getState().refresh();
   };
 
   useEffect(() => {
@@ -196,10 +198,11 @@ export function SettingsPage() {
     try {
       const info = await api.createBackup();
       toast(`تم إنشاء النسخة الاحتياطية (${formatBytes(info.sizeBytes)})`, "success");
-      void refreshBackups();
     } catch (caught) {
       toast(api.errorMessage(caught), "error");
     }
+    // A failed attempt is recorded too, so the notice follows either way.
+    void refreshBackups();
   };
 
   const restore = async (file: BackupFile) => {

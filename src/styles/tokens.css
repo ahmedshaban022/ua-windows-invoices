@@ -84,8 +84,8 @@
   --sheet-col-qty: 88px;
   --sheet-col-price: 148px;
   --sheet-col-total: 132px;
-  --sheet-col-actions: 52px;
-  --sheet-min-width: 640px;
+  --sheet-col-actions: 88px;
+  --sheet-min-width: 676px;
 
   /* Invoice document (A4 at 96 dpi) ----------------------------------- */
   --page-width: 210mm;

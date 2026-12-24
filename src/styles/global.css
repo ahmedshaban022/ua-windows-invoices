@@ -720,6 +720,16 @@ a:hover {
   background: var(--brand-softer);
 }
 
+.table .table__check {
+  width: 1%;
+  padding-inline-end: 0;
+}
+
+.table__check input {
+  display: block;
+  cursor: pointer;
+}
+
 .table__numeric {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -803,8 +813,8 @@ a:hover {
     --sheet-col-qty: 76px;
     --sheet-col-price: 124px;
     --sheet-col-total: 112px;
-    --sheet-col-actions: 46px;
-    --sheet-min-width: 580px;
+    --sheet-col-actions: 84px;
+    --sheet-min-width: 618px;
   }
 }
 

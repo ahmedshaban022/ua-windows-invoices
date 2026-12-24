@@ -119,7 +119,8 @@ export function ProductCombobox({
           } else if (event.key === "ArrowUp") {
             event.preventDefault();
             setActive((index) => Math.max(index - 1, 0));
-          } else if (event.key === "Enter") {
+          } else if (event.key === "Enter" && !event.ctrlKey) {
+            // Ctrl+Enter adds a line, it does not pick the marked suggestion.
             event.preventDefault();
             if (open && items[active]) {
               choose(items[active]);

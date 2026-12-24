@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Archive,
   FilePlus2,
@@ -9,8 +9,10 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { BackupNotice } from "./BackupNotice";
 import { useSettings } from "../state/settings";
 import { displayCompanyName } from "../lib/format";
+import { useShortcuts } from "../lib/shortcuts";
 
 const NAV_ITEMS = [
   { to: "/", label: "فاتورة جديدة", icon: FilePlus2, end: true },
@@ -31,6 +33,11 @@ const TITLES: Record<string, string> = {
 export function AppShell({ children }: { children: ReactNode }) {
   const settings = useSettings((state) => state.settings);
   const location = useLocation();
+  const navigate = useNavigate();
+
+  // Listening here also keeps the webview from printing or saving the page of
+  // the application on a screen that has no use for the shortcut.
+  useShortcuts({ new: () => navigate("/") });
 
   const title = location.pathname.startsWith("/preview")
     ? "عرض الفاتورة"
@@ -90,7 +97,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         </header>
         <main className="page">
-          <div className="page__inner">{children}</div>
+          <div className="page__inner">
+            <BackupNotice />
+            {children}
+          </div>
         </main>
       </div>
     </div>

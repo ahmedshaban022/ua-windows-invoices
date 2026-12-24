@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Eye, Plus, Printer, Save, Trash2 } from "lucide-react";
+import { Eye, PackagePlus, Plus, Printer, Save, Trash2 } from "lucide-react";
 
 import { InvoicePreview } from "../components/InvoicePreview";
 import { ProductCombobox } from "../components/ProductCombobox";
@@ -14,6 +14,7 @@ import {
   parseQuantity,
   todayIso,
 } from "../lib/format";
+import { useShortcuts } from "../lib/shortcuts";
 import type {
   ComputedInvoice,
   DiscountInput,
@@ -227,6 +228,8 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [recovered, setRecovered] = useState<WorkingCopy | null>(null);
+  // The line whose name field takes the focus once it is on screen.
+  const [focusKey, setFocusKey] = useState<string | null>(null);
 
   // What is stored right now: the fields, to tell whether there is anything to
   // save, and the version, to recognize a working copy that went stale.
@@ -471,6 +474,46 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
 
   const addLine = () => setLines((current) => [...current, emptyLine()]);
 
+  /** Add a line from the keyboard and continue typing in it. */
+  const addLineAndFocus = () => {
+    const line = emptyLine();
+    setLines((current) => [...current, line]);
+    setFocusKey(line.key);
+  };
+
+  useEffect(() => {
+    if (!focusKey) return;
+    document.getElementById(`item-${focusKey}`)?.focus();
+    setFocusKey(null);
+  }, [focusKey]);
+
+  /** Add a line that was typed by hand to the catalog and link it. */
+  const saveLineProduct = async (line: DraftLine) => {
+    const name = line.name.trim();
+    setBusy(true);
+    try {
+      const { product, created } = await api.addLineProduct(name, line.unitPrice);
+      setLines((current) =>
+        current.map((item) =>
+          // The user may have typed another name in the meantime.
+          item.key === line.key && item.name.trim() === name
+            ? { ...item, productId: product.id }
+            : item,
+        ),
+      );
+      toast(
+        created
+          ? `تمت إضافة «${product.name}» إلى الأصناف`
+          : `«${product.name}» موجود بالفعل في الأصناف، ولم يتغير سعره`,
+        "success",
+      );
+    } catch (error) {
+      toast(api.errorMessage(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const validate = (): boolean => {
     const meaningful = lines.filter((line) => line.name.trim().length > 0);
     if (meaningful.length === 0) {
@@ -600,6 +643,18 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
     navigate(`/preview/${invoice.id}`);
   };
 
+  useShortcuts({
+    save: () => {
+      if (busy) return;
+      if (!issued) void saveDraftInvoice();
+      else if (dirty) void saveIssuedInvoice();
+    },
+    print: () => {
+      if (!busy && !issued) void printDraft();
+    },
+    addLine: addLineAndFocus,
+  });
+
   if (!settings) return <Loading label="جارٍ تحميل الإعدادات…" />;
 
   const totalMinor = computed?.totalMinor ?? 0;
@@ -646,15 +701,16 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
               onClick={saveIssuedInvoice}
               loading={busy}
               disabled={busy || !dirty}
+              title="Ctrl+S"
             >
               <Save size={16} aria-hidden="true" /> حفظ التعديلات
             </Button>
           ) : (
             <>
-              <Button variant="soft" onClick={printDraft} loading={busy}>
+              <Button variant="soft" onClick={printDraft} loading={busy} title="Ctrl+P">
                 <Printer size={16} aria-hidden="true" /> طباعة
               </Button>
-              <Button onClick={saveDraftInvoice} loading={busy}>
+              <Button onClick={saveDraftInvoice} loading={busy} title="Ctrl+S">
                 <Save size={16} aria-hidden="true" /> حفظ كمسودة
               </Button>
               <Button variant="primary" onClick={issueInvoice} loading={busy}>
@@ -721,7 +777,7 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
         title="بنود الفاتورة"
         flush
         actions={
-          <Button size="sm" variant="soft" onClick={addLine}>
+          <Button size="sm" variant="soft" onClick={addLine} title="Ctrl+Enter">
             <Plus size={15} aria-hidden="true" /> بند جديد
           </Button>
         }
@@ -826,6 +882,7 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
                 <tr key={line.key}>
                   <td className="sheet__item">
                     <ProductCombobox
+                      id={`item-${line.key}`}
                       value={line.name}
                       exponent={exponent}
                       currencyCode={currencyCode}
@@ -860,6 +917,15 @@ function InvoiceEditor({ invoice }: { invoice: Invoice | null }) {
                   </td>
                   <td>
                     <div className="table__actions">
+                      {line.productId === null && line.name.trim().length > 0 ? (
+                        <IconButton
+                          label="إضافة إلى الأصناف"
+                          onClick={() => void saveLineProduct(line)}
+                          disabled={busy}
+                        >
+                          <PackagePlus size={16} aria-hidden="true" />
+                        </IconButton>
+                      ) : null}
                       <IconButton
                         label="حذف البند"
                         onClick={() => removeLine(line.key)}

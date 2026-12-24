@@ -15,7 +15,7 @@ import {
   Select,
 } from "../components/ui";
 import * as api from "../lib/api";
-import { formatMinor } from "../lib/format";
+import { formatMinor, parseAmount } from "../lib/format";
 import type {
   ColumnMapping,
   ImportPreview,
@@ -85,7 +85,7 @@ export function ProductsPage() {
   const submit = async () => {
     setSaving(true);
     try {
-      const parsed = parsePriceToMinor(form.price, exponent);
+      const parsed = parseAmount(form.price, exponent);
       if (parsed === null) {
         toast("السعر غير صحيح", "error");
         return;
@@ -334,20 +334,6 @@ export function ProductsPage() {
       />
     </>
   );
-}
-
-/** Parse a typed price into minor units (mirrors the Rust rounding rules). */
-function parsePriceToMinor(text: string, exponent: number): number | null {
-  const cleaned = text.trim().replace(/[,\s]/g, "").replace(/٫/g, ".");
-  if (cleaned.length === 0) return null;
-  if (!/^\d*\.?\d*$/.test(cleaned)) return null;
-  const [intPart = "0", fracPart = ""] = cleaned.split(".");
-  const intValue = Number(intPart || "0");
-  if (!Number.isFinite(intValue)) return null;
-  const kept = fracPart.slice(0, exponent).padEnd(exponent, "0");
-  let minor = intValue * 10 ** exponent + Number(kept || "0");
-  if (fracPart.length > exponent && Number(fracPart[exponent]) >= 5) minor += 1;
-  return minor;
 }
 
 /* --------------------------------------------------------------- import UI */

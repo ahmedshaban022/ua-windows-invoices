@@ -36,6 +36,13 @@ export interface ProductInput {
   sku?: string | null;
 }
 
+/** The product behind an invoice line that was typed by hand. */
+export interface LineProduct {
+  product: Product;
+  /** False when the catalog already held a product with this name. */
+  created: boolean;
+}
+
 export type InvoiceStatus = "draft" | "issued";
 
 export interface SellerSnapshot {
@@ -282,6 +289,17 @@ export interface BackupValidation {
   sha256: string;
   sizeBytes: number;
   message: string;
+}
+
+/** Whether the user has to do something about the backups. */
+export type BackupHealth = "ok" | "failed" | "stale" | "never";
+
+export interface BackupStatus {
+  health: BackupHealth;
+  /** When the data was last known to be in a backup file. */
+  lastSuccessAt: string | null;
+  /** Why the latest attempt failed. */
+  error: string | null;
 }
 
 export interface BackupFile {

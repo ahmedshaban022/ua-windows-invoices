@@ -6,6 +6,7 @@ use crate::domain::error::AppResult;
 use crate::services::excel_io::{
     self, ColumnMapping, ImportPreview, ImportResult, MatchStrategy, SheetPreview,
 };
+use crate::services::invoicing::InvoiceFilter;
 use crate::state::AppState;
 
 /// Read a workbook: sheets, headers and a sample of the rows.
@@ -67,6 +68,18 @@ pub fn excel_export(
     let query = query.unwrap_or_default();
     let path = std::path::PathBuf::from(path);
     state.with_conn(|conn| excel_io::export(conn, &path, &query, &currency))
+}
+
+/// Export the invoices the history filter matches to an `.xlsx` file.
+#[tauri::command]
+pub fn excel_export_invoices(
+    state: State<'_, AppState>,
+    path: String,
+    filter: InvoiceFilter,
+) -> AppResult<usize> {
+    let currency = state.currency()?;
+    let path = std::path::PathBuf::from(path);
+    state.with_conn(|conn| excel_io::export_invoices(conn, &path, &filter, &currency))
 }
 
 /// Write the import template file.

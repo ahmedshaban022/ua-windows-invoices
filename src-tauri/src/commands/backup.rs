@@ -8,8 +8,52 @@ use tauri::{AppHandle, Manager};
 
 use crate::db;
 use crate::domain::error::{AppError, AppResult};
-use crate::services::backup::{self, BackupInfo, BackupValidation};
+use crate::services::backup::{self, BackupInfo, BackupStatus, BackupValidation};
+use crate::services::settings::AppSettings;
 use crate::state::AppState;
+
+/// The folder the backups go to: the configured one, or the default.
+fn backup_folder(state: &AppState, settings: &AppSettings) -> PathBuf {
+    if settings.backup_location.trim().is_empty() {
+        state.paths.backups.clone()
+    } else {
+        PathBuf::from(settings.backup_location.trim())
+    }
+}
+
+/// Create a backup at `target` and record how it went.
+fn back_up_to(state: &AppState, target: &Path) -> AppResult<BackupInfo> {
+    state.with_conn(|conn| {
+        let result = backup::create_backup(conn, target, Some(&state.paths.brand));
+        // A history entry that cannot be written must not hide the outcome.
+        let _ = match &result {
+            Ok(info) => backup::record_success(conn, info),
+            Err(error) => backup::record_failure(conn, target, error),
+        };
+        result
+    })
+}
+
+/// Create an automatic backup when the feature is enabled in Settings.
+///
+/// Runs at launch, before there is a window to report to. A failure is kept in
+/// the history, where `backup_status` finds it.
+pub fn run_auto_backup(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(settings) = state.settings() else {
+        return;
+    };
+    if !settings.auto_backup_enabled {
+        return;
+    }
+
+    let folder = backup_folder(&state, &settings);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = folder.join(format!("invoice-autobackup-{stamp}.zip"));
+    if back_up_to(&state, &target).is_ok() {
+        let _ = backup::prune_backups(&folder, settings.auto_backup_retention.max(1) as usize);
+    }
+}
 
 /// A backup file found in the backup folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,36 +77,18 @@ pub fn create_backup(app: AppHandle, destination: Option<String>) -> AppResult<B
     let target = match destination.filter(|value| !value.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
         None => {
-            let folder = if settings.backup_location.trim().is_empty() {
-                state.paths.backups.clone()
-            } else {
-                PathBuf::from(settings.backup_location.trim())
-            };
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            folder.join(format!("invoice-backup-{stamp}.zip"))
+            backup_folder(&state, &settings).join(format!("invoice-backup-{stamp}.zip"))
         }
     };
+    back_up_to(&state, &target)
+}
 
-    let info =
-        state.with_conn(|conn| backup::create_backup(conn, &target, Some(&state.paths.brand)))?;
-
-    // Record the attempt in the history table.
-    let _ = state.with_conn(|conn| -> AppResult<()> {
-        conn.execute(
-            "INSERT INTO backup_history(destination, file_path, sha256, size_bytes, result, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'success', ?5)",
-            params![
-                target.to_string_lossy().to_string(),
-                info.file_path,
-                info.sha256,
-                info.size_bytes as i64,
-                crate::db::now()
-            ],
-        )?;
-        Ok(())
-    });
-
-    Ok(info)
+/// Whether the backups need the user's attention.
+#[tauri::command]
+pub fn backup_status(app: AppHandle) -> AppResult<BackupStatus> {
+    let state = app.state::<AppState>();
+    state.with_conn(|conn| backup::status(conn, chrono::Utc::now()))
 }
 
 /// Validate a backup file without restoring it.
@@ -133,11 +159,7 @@ pub fn restore_backup(app: AppHandle, path: String) -> AppResult<BackupInfo> {
 pub fn list_backups(app: AppHandle) -> AppResult<Vec<BackupFile>> {
     let state = app.state::<AppState>();
     let settings = state.settings()?;
-    let folder = if settings.backup_location.trim().is_empty() {
-        state.paths.backups.clone()
-    } else {
-        PathBuf::from(settings.backup_location.trim())
-    };
+    let folder = backup_folder(&state, &settings);
 
     let entries = match std::fs::read_dir(&folder) {
         Ok(entries) => entries,
@@ -181,12 +203,7 @@ pub fn prune_backups(app: AppHandle, retention: Option<usize>) -> AppResult<usiz
     let state = app.state::<AppState>();
     let settings = state.settings()?;
     let retention = retention.unwrap_or(settings.auto_backup_retention.max(1) as usize);
-    let folder = if settings.backup_location.trim().is_empty() {
-        state.paths.backups.clone()
-    } else {
-        PathBuf::from(settings.backup_location.trim())
-    };
-    backup::prune_backups(&folder, retention)
+    backup::prune_backups(&backup_folder(&state, &settings), retention)
 }
 
 /// The last successful backup timestamp, shown in Settings.
